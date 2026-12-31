@@ -987,6 +987,55 @@ describe('createAiVideoService', () => {
     expect(settled).not.toHaveBeenCalled()
   })
 
+  it.each([false, true])('clears a new video hold on proxy authentication before reading a broken 407 body (strict=%s)', async (strict) => {
+    const body = new ReadableStream<Uint8Array>({ start(controller) { controller.error(new Error('net::ERR_TUNNEL_CONNECTION_FAILED')) } })
+    const send = vi.fn<typeof fetch>().mockResolvedValue(new Response(body, { status: 407 }))
+    const { service, tasks } = setup(send, strict ? { afterTakeover: true } : {})
+    const input = { requestId: 'proxy-video', expectedUserId: 7, group: 'grok', model: 'grok-imagine-video', prompt: '海浪', seconds: '5' }
+    const dispatched: boolean[] = []
+    const result = service.generate(41, input, { onStage: () => undefined, onRelayDispatch: (sent) => { dispatched.push(sent) } })
+    await expect(result).rejects.toThrow(/当前网络需要先登录认证，或请求被网络拦截.*网络设置/)
+    await expect(result).rejects.not.toThrow(aiVideoUnconfirmedSubmissionMessage)
+    expect(dispatched).toEqual([true, false])
+    expect(tasks.clearUnconfirmed).toHaveBeenCalledWith(7, input.requestId)
+    await expect(service.resumeRequest(41, 7, input.requestId)).resolves.toBeNull()
+    expect(send).toHaveBeenCalledOnce()
+  })
+
+  it.each([
+    ['a login page', () => new Response('<!DOCTYPE html><title>private</title>')],
+    ['a forbidden page', () => new Response('private', { status: 403, headers: { 'content-type': 'text/html' } })],
+    ['a redirect', () => new Response(null, { status: 302 })],
+    ['a redirect blocked by Electron', () => { throw new Error('Attempted to redirect, but redirect policy was \'error\'') }],
+    ['a proxy error without a response', () => { throw new Error('net::ERR_PROXY_AUTH_REQUESTED') }],
+  ] as const)('keeps the video hold and charge warning when network authentication returns %s', async (_label, answer) => {
+    const send = vi.fn<typeof fetch>(async () => answer())
+    const { service, tasks } = setup(send)
+    const input = { requestId: 'intercepted-video', group: 'grok', model: 'grok-imagine-video', prompt: '海浪', seconds: '5' }
+    const result = service.generate(41, input)
+    await expect(result).rejects.toThrow(/当前网络需要先登录认证，或请求被网络拦截.*网络设置/)
+    await expect(result).rejects.toThrow(aiVideoUnconfirmedSubmissionMessage)
+    const error = await result.catch((failure: Error) => failure)
+    expect(error instanceof Error && isAiVideoUnconfirmedSubmission(error.message)).toBe(true)
+    expect(tasks.clearUnconfirmed).not.toHaveBeenCalled()
+    await expect(service.resumeRequest(41, 7, input.requestId)).rejects.toThrow(aiVideoUnconfirmedSubmissionMessage)
+    expect(send).toHaveBeenCalledOnce()
+    expect(send.mock.calls[0][1]?.redirect).toBe('error')
+  })
+
+  it('keeps an earlier video hold if a later attempt receives 407', async () => {
+    const send = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response('<html>maintenance</html>', { status: 503, headers: { 'content-type': 'text/html' } }))
+      .mockResolvedValueOnce(new Response(null, { status: 407 }))
+    const { service, tasks } = setup(send)
+    const input = { requestId: 'earlier-video', group: 'grok', model: 'grok-imagine-video', prompt: '海浪', seconds: '5' }
+    await expect(service.generate(41, input)).rejects.toThrow(/^视频提交结果不明确/)
+    await expect(service.generate(41, input)).rejects.toThrow('网络设置')
+    expect(tasks.clearUnconfirmed).not.toHaveBeenCalled()
+    await expect(service.resumeRequest(41, 7, input.requestId)).rejects.toThrow(aiVideoUnconfirmedSubmissionMessage)
+    expect(send).toHaveBeenCalledTimes(2)
+  })
+
   it('reports offline and clears only the unsent video hold when starting without a network', async () => {
     const send = vi.fn<typeof fetch>().mockRejectedValue(new Error('net::ERR_INTERNET_DISCONNECTED'))
     const routed = createRelayLineFetch({

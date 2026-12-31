@@ -63,7 +63,7 @@ export default function register({ check, open }) {
           return { ok: true, data: { ...data, sessionRevision: login.revision, pendingSend: { ...pendingSend } } }
         } }), [login])
         const onOpenPending = () => setAtHome(false)
-        const home = useFirstRunHome({ firstRun: login.expired ? undefined : api, owner: login.owner, chat, chatState: state, balance, notify: quiet, onOpenPending, onLeavePending: quiet })
+        const home = useFirstRunHome({ firstRun: login.expired ? undefined : api, owner: login.owner, chat, chatState: state, balance, notify: quiet, onOpenPending, onLeavePending: quiet, onCheckNetwork: () => calls.push(['diagnose']) })
         window.shown = home?.snapshot
         if (atHome && home) return React.createElement(HostHome, {
           chat, state, firstRun: home, platform: 'windows', openFeatures: new Set(), dark: false, hero: defaultHostHeroPreferences,
@@ -83,6 +83,17 @@ export default function register({ check, open }) {
     await view.locator('.first-run-bubble').waitFor()
     return view
   }
+
+  check('installation help opens local steps and diagnosis without retrying or sending a paused message', async (page) => {
+    const view = await openFailedMessage(page, null, { providerId: 'codex', phase: 'failed', retryable: true, failureKind: 'network', downloadIssue: 'proxy-auth' })
+    const card = view.locator('.first-run-card.failed')
+    await card.getByRole('button', { name: '查看步骤' }).click()
+    await card.getByText(/联系网络管理员/).first().waitFor()
+    await card.getByRole('button', { name: '收起步骤' }).click()
+    await card.getByRole('button', { name: '检测网络' }).click()
+    assert.deepEqual(await page.evaluate(() => window.pendingCalls), [['diagnose']])
+    assert.equal(await view.locator('.first-run-bubble').textContent(), '做周报')
+  })
 
   check('a failed pending message keeps extra words on Enter and sends them only on explicit retry', async (page) => {
     const view = await openFailedMessage(page, 'NETWORK_ERROR')

@@ -1,4 +1,4 @@
-import type { FirstRunDiskSpace, FirstRunInstallState } from '../../../core/first-run-contract'
+import type { FirstRunDiskSpace, FirstRunInstallState, InstallDownloadIssue } from '../../../core/first-run-contract'
 import type { DesktopPlatform } from '../../app/types'
 import type { IconName } from '../../ui/Icon'
 import { describeProgress, installSpaceHint } from '../agents/agents-state'
@@ -19,6 +19,7 @@ export interface InstallCopy {
   title: string
   detail?: string
   spaceHint?: string
+  downloadIssue?: InstallDownloadIssue
   actions: ReadonlyArray<{ id: InstallAction; label: string }>
 }
 
@@ -42,6 +43,7 @@ function authorizationName(platform: DesktopPlatform): string {
 
 interface FailureOptions {
   readonly platform: DesktopPlatform
+  readonly downloadIssue?: InstallDownloadIssue
   readonly disk?: InstallDiskSpace
   readonly networkTimeout?: true
   /** 说不出类别时的那一句。 */
@@ -50,10 +52,32 @@ interface FailureOptions {
   readonly verb?: '安装' | '更新'
 }
 
+export const downloadHelp: Readonly<Record<InstallDownloadIssue, { title: string; detail: string; steps: readonly string[] }>> = {
+  'proxy-auth': {
+    title: '代理需要认证', detail: '请先确认代理设置，或换用其他网络。',
+    steps: ['打开电脑的网络设置，确认正在使用的代理。', '如果代理要求账号和密码，请联系网络管理员，或换用手机热点。', '网络恢复后，回到工具卡片重试。'],
+  },
+  'network-login': {
+    title: '可能需要上网认证', detail: '下载时遇到了网页或跳转，请先在浏览器中确认。',
+    steps: ['在浏览器中打开常用网站，查看是否需要上网认证。', '确认是所在网络的认证页后再登录，或换用手机热点。', '确认可以上网后，回到工具卡片重试。'],
+  },
+  'content-mismatch': {
+    title: '下载内容不符', detail: '已停止安装，请换用可信网络后重试。',
+    steps: ['请勿自行打开这次下载的文件。', '换用可信网络，再回到这里点「重试」。', '如果仍然提示内容不符，请联系客服。'],
+  },
+}
+
 /** 首页和“AI 智能体”两页的失败说法都从这里出。 */
-export function describeFailure(failure: InstallFailure, { platform, disk, networkTimeout, detail = '请重试。', verb = '安装' }: FailureOptions): Omit<InstallCopy, 'tone' | 'icon'> {
+export function describeFailure(failure: InstallFailure, { platform, disk, networkTimeout, downloadIssue, detail = '请重试。', verb = '安装' }: FailureOptions): Omit<InstallCopy, 'tone' | 'icon'> {
   const authorization = authorizationName(platform)
   const retry = { id: 'install', label: '重试' } as const
+  if (downloadIssue && (failure === 'network' || failure === 'damaged')) {
+    const help = downloadHelp[downloadIssue]
+    return {
+      title: help.title, detail: help.detail, downloadIssue,
+      actions: [retry, { id: 'check-network', label: '检测网络' }, { id: 'show-steps', label: '查看步骤' }],
+    }
+  }
   switch (failure) {
     case 'network':
       return {
@@ -144,10 +168,10 @@ export function describeInstall(view: InstallView, name: string, platform: Deskt
         const { title, label, detail = view.detail } = installAccountAction(view.actionHint, view.credited)
         return { tone: 'failed', icon: 'triangle-alert', title, detail, actions: [{ id: view.actionHint, label }] }
       }
+      const copy = describeFailure(view.failure, { platform, disk: view.disk, detail: view.detail, networkTimeout: view.networkTimeout, downloadIssue: view.downloadIssue })
       return {
-        tone: 'failed', icon: 'triangle-alert',
-        ...describeFailure(view.failure, { platform, disk: view.disk, detail: view.detail, networkTimeout: view.networkTimeout }),
-        ...(view.onAgentsPage ? { actions: [{ id: 'install', label: '去安装' }] } : {}),
+        tone: 'failed', icon: 'triangle-alert', ...copy,
+        ...(view.onAgentsPage ? { actions: [{ id: 'install', label: '去安装' }, ...(copy.downloadIssue ? copy.actions.slice(1) : [])] } : {}),
       }
     case 'ready':
       return { tone: 'ready', icon: 'circle-check', title: appendToName(name, '已就绪'), detail: '可以开始对话。', actions: [] }
@@ -267,6 +291,7 @@ export function readInstallView(state: FirstRunInstallState, showInstallAction: 
         // 重新授权也没用的，是这个电脑账号自己没有管理员权限。
         failure: state.failureKind === 'elevation-declined' && !state.retryable ? 'administrator' : installFailures[state.failureKind ?? 'unknown'],
         ...(state.failureKind === 'network' && state.networkTimeout ? { networkTimeout: true } : {}),
+        ...(state.downloadIssue ? { downloadIssue: state.downloadIssue } : {}),
         percent,
         ...(state.problemCode ? { problemCode: state.problemCode } : {}),
         ...((state.failureKind ?? 'unknown') === 'unknown' && state.customerMessage ? { detail: state.customerMessage.replace(/^安装未完成，/, '') } : {}),

@@ -4,6 +4,7 @@ import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { networkAuthenticationMessage } from '../../network-failure'
 import { createNativeChatGuard } from '../guard'
 import { createAiAssetStoreAttachmentResolver, type NativeChatAttachmentResolver } from '../attachments'
 import { account, cleanUpServices, fixture as chatFixture } from '../service.test-support'
@@ -1371,6 +1372,7 @@ describe('codex native-chat adapter + createNativeChatGuard integration', () => 
     ['queued JSON', '', '', 'turn-failed'],
     ['queued SSE', '', '', 'turn-failed'],
     ['HTTP 403', '', '', 'turn-failed'],
+    ['portal', '', '', 'turn-failed'],
     ['queued SSE', ' \n', '  ', 'turn-failed'],
     ['queued JSON', '已回答', '', 'turn-completed'],
     ['HTTP 403', '', '最终回答', 'turn-completed'],
@@ -1380,6 +1382,11 @@ describe('codex native-chat adapter + createNativeChatGuard integration', () => 
     let hits = 0
     const upstreamBaseUrl = await startMockResponsesUpstream((_req, _body, res) => {
       hits++
+      if (format === 'portal') {
+        res.writeHead(200, { 'content-type': 'text/html' })
+        res.end('<html>private-portal</html>')
+        return
+      }
       if (format === 'HTTP 403') {
         res.writeHead(403, { 'content-type': 'application/json' })
         res.end(JSON.stringify({ error: { code: 'insufficient_user_quota', message: '用户额度不足, 剩余额度: 0' } }))
@@ -1410,10 +1417,13 @@ describe('codex native-chat adapter + createNativeChatGuard integration', () => 
       const terminal = () => events.filter((event) => event.type === 'turn-completed' || event.type === 'turn-failed')
       await vi.waitFor(() => expect(terminal()).toHaveLength(1))
       expect(hits).toBe(1)
+      const failure = format === 'portal'
+        ? { code: 'NETWORK_ERROR', customerMessage: networkAuthenticationMessage }
+        : { code: 'INSUFFICIENT_BALANCE', actionHint: 'topup' }
       expect(terminal()).toMatchObject([expected === 'turn-failed'
-        ? { type: expected, error: { code: 'INSUFFICIENT_BALANCE', actionHint: 'topup' } }
+        ? { type: expected, error: failure }
         : { type: expected, ...(delta || finalMessage ? { text: finalMessage || delta } : {}) }])
-      expect(JSON.stringify(events)).not.toMatch(/insufficient balance|剩余额度: 0/)
+      expect(JSON.stringify(events)).not.toMatch(/insufficient balance|剩余额度: 0|private-portal/)
     } finally {
       await guard.close()
     }

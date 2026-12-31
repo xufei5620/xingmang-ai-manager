@@ -46,6 +46,64 @@ describe('update request guard', () => {
     expect(createUpdateRequestGuard({ createRequest: 'not a function' })).toBeNull()
   })
 
+  it.each([
+    [200, ['text/html; charset=utf-8'], null, true],
+    [200, 'text/plain', Buffer.from('<html>portal-private</html>'), true],
+    [200, undefined, '  <!doctype html><html>login</html>', true],
+    [200, 'text/plain', 'version: 1.2.3\nreleaseNotes: <html>Example</html>', false],
+    [302, 'text/html', '<html>redirect</html>', false],
+    [403, 'application/json', '{"message":"Forbidden"}', false],
+    [407, undefined, null, true],
+    [503, 'text/html', '<html>maintenance</html>', false],
+  ] as const)('observes the manifest response (%i %s %s) without reading any additional bytes', (statusCode, contentType, body, expected) => {
+    const executor = new FakeExecutor()
+    const guard = createUpdateRequestGuard(executor)
+    const check = guard?.observeCheck()
+    const { request } = libraryRequest(executor, body !== null)
+    const response = Object.assign(new EventEmitter(), { statusCode, headers: { 'content-type': contentType } })
+    request.emit('response', response)
+    if (body === null) expect(response.listenerCount('data')).toBe(0)
+    else response.emit('data', body)
+    response.emit('end')
+    check?.stop()
+    expect(check?.authentication).toBe(expected)
+    expect(JSON.stringify(check)).not.toContain('portal-private')
+    expect(request.aborted).toBe(false)
+  })
+
+  it('recognizes a split HTML prefix without inspecting markup inside the release notes', () => {
+    for (const [first, expected] of [['  <ht', true], ['version: 1\nnotes: <ht', false]] as const) {
+      const executor = new FakeExecutor()
+      const guard = createUpdateRequestGuard(executor)
+      const check = guard?.observeCheck()
+      const { request } = libraryRequest(executor, true)
+      const response = Object.assign(new EventEmitter(), { statusCode: 200 })
+      request.emit('response', response)
+      response.emit('data', Buffer.from(first))
+      response.emit('data', Buffer.from('ml>private-portal</html>'))
+      response.emit('end')
+      check?.stop()
+      expect(check?.authentication).toBe(expected)
+      expect(JSON.stringify(check)).not.toContain('private-portal')
+    }
+  })
+
+  it('keeps late responses from a previous check and a download out of the current check', () => {
+    const executor = new FakeExecutor()
+    const guard = createUpdateRequestGuard(executor)
+    const previous = guard?.observeCheck()
+    const late = libraryRequest(executor)
+    previous?.stop()
+    const download = libraryRequest(executor)
+    const current = guard?.observeCheck()
+    for (const { request } of [late, download]) {
+      request.emit('response', Object.assign(new EventEmitter(), { statusCode: 407 }))
+    }
+    current?.stop()
+    expect(previous?.authentication).toBe(false)
+    expect(current?.authentication).toBe(false)
+  })
+
   it('hands every request and response through and notes when data arrived', () => {
     let now = 1_000
     const executor = new FakeExecutor()

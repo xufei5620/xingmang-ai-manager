@@ -1,3 +1,4 @@
+import { isNetworkAuthenticationResponse, networkAuthenticationMessage } from '../network-failure'
 import {
   classifyRelayQuotaFailure,
   classifySub2apiBillingFailure,
@@ -964,6 +965,7 @@ export function isNativeChatErrorCode(value: unknown): value is NativeChatErrorC
 }
 
 function mapHttpStatusToChatErrorCode(statusCode: number): ChatErrorCode | null {
+  if (isNetworkAuthenticationResponse(statusCode)) return 'NETWORK_ERROR'
   if (statusCode === 401) return 'UNAUTHENTICATED'
   if (statusCode === 402) return 'MODEL_TEMPORARILY_UNAVAILABLE'
   if (statusCode === 403) return 'BACKEND_GUARD_BLOCKED'
@@ -1364,6 +1366,15 @@ export function mapErrorToNativeChatError(
 
   // The adapter, guard and service can normalize the same failure in turn.
   // Keep the adapter's decision after the original site and payload are gone.
+  // Keep only our fixed network guidance, never the portal text or its URL.
+  if ((statusCode !== undefined && !options.inStream && isNetworkAuthenticationResponse(statusCode))
+    || (rawCode === 'NETWORK_ERROR' && (rawMessage === networkAuthenticationMessage
+      || (error && typeof error === 'object' && 'customerMessage' in error && error.customerMessage === networkAuthenticationMessage)))) {
+    return {
+      code: 'NETWORK_ERROR', chatErrorCode: 'NETWORK_ERROR', customerMessage: networkAuthenticationMessage,
+      retryable: explicitRetryable ?? true, actionHint: 'retry',
+    }
+  }
   const classified = rawCode === 'CHAT_ALLOWANCE_LIMIT' || rawCode === 'SUBSCRIPTION_LIMIT'
     || rawCode === 'MODEL_TEMPORARILY_UNAVAILABLE' || rawCode === 'INSUFFICIENT_BALANCE' ? rawCode : null
   const payload = options.quotaPayload ?? error

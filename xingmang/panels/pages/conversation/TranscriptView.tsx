@@ -27,6 +27,7 @@ export interface TranscriptActions extends MarkdownActions, FileChangeActions {
 export interface StopProgress {
   rechargedBalanceLabel?: string
   installPercent?: number
+  canOpenNetworkSettings?: boolean
 }
 
 export interface TranscriptProviderInfo extends Pick<StopCause, 'canChangeModel' | 'canCompact'> {
@@ -41,17 +42,18 @@ interface StopCardProps extends StopProgress {
   onAction: TranscriptActions['onNoticeAction']
 }
 
-function noticeFor(cause: StopCause, { rechargedBalanceLabel, installPercent }: StopProgress): StopNotice {
+function noticeFor(cause: StopCause, { rechargedBalanceLabel, installPercent, canOpenNetworkSettings }: StopProgress): StopNotice {
   if (rechargedBalanceLabel !== undefined && (cause.code ? cause.code === 'INSUFFICIENT_BALANCE' : cause.reason === 'insufficient-balance')) {
     const notice = describeRecharged(rechargedBalanceLabel, cause.hasProgress)
     return cause.requestSent && !cause.hasProgress ? { ...notice, detail: retryChargeWarning } : notice
   }
   if (installPercent !== undefined && cause.code === 'TOOL_NOT_INSTALLED') return describeInstalling(cause.providerName)
-  return describeStop({ ...cause, inConversation: true })
+  return describeStop({ ...cause, inConversation: true, canOpenNetworkSettings })
 }
 
-export function StopCard({ cause, turnId, onAction, rechargedBalanceLabel, installPercent }: StopCardProps) {
-  const { actions, ...notice } = noticeFor(cause, { rechargedBalanceLabel, installPercent })
+export function StopCard({ cause, turnId, onAction, ...progress }: StopCardProps) {
+  const { actions, ...notice } = noticeFor(cause, progress)
+  const { installPercent } = progress
   return <NoticeCard {...notice} progressPercent={notice.tone === 'busy' ? installPercent : undefined} actions={actions.map(({ id, label, primary }) => ({ label, primary, onSelect: () => onAction(id, turnId) }))} />
 }
 
@@ -205,7 +207,7 @@ function TurnContent(props: TurnViewProps) {
           {stop && !(unanswered && canResume && stop.byCustomer) && (stop.byCustomer
             ? <Stopped stop={stop} latest={latest} turnId={turnId} onAction={actions.onNoticeAction} />
             : latest
-              ? <StopCard cause={{ ...stop, providerName, modelName: props.modelName, canChangeModel: props.canChangeModel, canCompact: props.canCompact }} turnId={turnId} onAction={actions.onNoticeAction} rechargedBalanceLabel={props.rechargedBalanceLabel} installPercent={props.installPercent} />
+              ? <StopCard cause={{ ...stop, providerName, modelName: props.modelName, canChangeModel: props.canChangeModel, canCompact: props.canCompact }} turnId={turnId} onAction={actions.onNoticeAction} rechargedBalanceLabel={props.rechargedBalanceLabel} installPercent={props.installPercent} canOpenNetworkSettings={props.canOpenNetworkSettings} />
               : <div className="conversation-stopped"><span>{describeStop({ ...stop, providerName, modelName: props.modelName }).title}</span></div>)}
           {turn.finishedAt && (
             <div className="conversation-reply-footer">

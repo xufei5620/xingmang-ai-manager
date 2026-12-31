@@ -6,6 +6,7 @@ import { createAiImageService, type AiImageAssetWriter, type AiImageEditMask, ty
 import { AiRequestQuotaError } from '../ai-request-quota'
 import type { ChatCredentialCoordinator } from '../chat-credential-coordinator'
 import { GenerationNotSubmitted, type GenerationReply, type GenerationSendContext } from '../generation-desk'
+import { networkAuthenticationMessage } from '../network-failure'
 import { maximumPictureBytes } from './canvas-library'
 
 export interface CanvasPictureRequest {
@@ -145,6 +146,8 @@ export function createCanvasPictureSender(options: CanvasPictureSenderOptions): 
       if (!dispatched) throw new GenerationNotSubmitted(error instanceof Error ? error.message : String(error))
       // 图已经拿到一部分、或者拿到了下载地址：钱已经扣了，先把有的收好。
       if (files.length || links.length) return received()
+      // 401、403 也可能只收到一张登录网页，不能把它当作服务端的明确拒单。
+      if (error instanceof Error && error.message.startsWith(networkAuthenticationMessage)) throw error
       // 服务端明明白白说了不行。有没有扣费要看用量明细，这里不替它说。
       if (status >= 400 && status < 500) return buildRefusedOutcome(error)
       throw error

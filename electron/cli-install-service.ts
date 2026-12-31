@@ -73,7 +73,7 @@ import {
 import { ensureManagedNpmLayout, managedNpmDirectoryId, prepareManagedNpmRecovery, type ManagedNpmLayout } from './managed-cli'
 import { managedNpmCacheRoot } from './managed-cli-paths'
 import { isRegisteredTrustedManagedWindowsPath } from './managed-path-trust'
-import { officialRegistryUnreachableMarker } from './network-failure'
+import { isNetworkAuthenticationResponse, networkAuthenticationMessage, officialRegistryUnreachableMarker } from './network-failure'
 import { installNodeRuntime as installNodeRuntimeLts } from './node-runtime'
 import {
   describeNpmCommandFailure,
@@ -495,6 +495,9 @@ export async function fetchNpmPackageReleaseMetadata(
     }))
     if (!response.ok) {
       discardResponseBody(response.body)
+      if ((response.status === 401 || response.status === 403) && isNetworkAuthenticationResponse(response.status, response.headers.get('content-type'))) {
+        throw new Error(`${sourceLabel} HTTP ${response.status}，${networkAuthenticationMessage}`)
+      }
       throw new Error(`${sourceLabel} HTTP ${response.status}`)
     }
     const body = await readBoundedResponseText(
@@ -506,6 +509,7 @@ export async function fetchNpmPackageReleaseMetadata(
     signal.throwIfAborted()
     const release = parseNpmPackageReleaseMetadata(body, packageName)
     if (!release || (version !== 'latest' && release.version !== version)) {
+      if (isNetworkAuthenticationResponse(response.status, response.headers.get('content-type'), body)) throw new Error(networkAuthenticationMessage)
       throw new Error(`${sourceLabel}返回的包名、版本或 SHA-512 完整性元数据无效`)
     }
     return release

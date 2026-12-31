@@ -147,6 +147,25 @@ function createWorld(overrides: Partial<FirstRunServiceOptions> = {}) {
 }
 
 describe('first run journey', () => {
+  it.each([
+    ['HTTP 407', 'proxy-auth', '代理需要认证'],
+    ['unexpected redirect', 'network-login', '上网认证'],
+    ['EINTEGRITY', 'content-mismatch', '下载内容不符'],
+  ])('keeps a paused draft and a safe explanation for download issue %s', async (raw, downloadIssue, explanation) => {
+    const { world, state, enqueue } = createWorld()
+    await state()
+    await enqueue()
+    world.installs[0].progress({ phase: 'installing-tool', step: 'download', percent: 10 })
+    world.installs[0].done.reject(new Error(raw + ' private'))
+    await settle()
+    const { installState, pendingSend } = await state()
+    expect(installState).toMatchObject({ phase: 'failed', downloadIssue, customerMessage: expect.stringContaining(explanation) })
+    expect(installState.customerMessage).not.toMatch(/407|private|EINTEGRITY|已清理/)
+    expect(pendingSend).toMatchObject({ phase: 'paused-on-install-failed', draft: { text: message.text } })
+    expect(world.installs).toHaveLength(1)
+    expect(world.attempts).toEqual([])
+  })
+
   it.each(['codex', 'claude'])('uses the displayed permission from the pending controller through %s conversation creation', async (id) => {
     const whenToolReady = vi.fn<() => Promise<FirstRunToolReadiness>>()
       .mockResolvedValueOnce({ status: 'needs-attention', reason: '重新选择来源', action: 'switch-source' })

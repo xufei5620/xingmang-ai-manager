@@ -14,8 +14,9 @@ import {
 import { staleAccountMessage } from '../account-work-gate'
 import { isRecord } from '../input-guards'
 import { parseTwoFactorCode } from '../ipc/parsers/account'
-import { classifyNetworkFailure, isProxyAuthFailure, networkFailureMessages, proxyAuthRequiredMessage, type NetworkFailureReason } from '../network-failure'
+import { classifyNetworkFailure, isProxyAuthFailure, networkAuthenticationMessage, networkFailureMessages, proxyAuthRequiredMessage, type NetworkFailureReason } from '../network-failure'
 import { RealmAccountError } from '../realm-account'
+import { Sub2ApiLoginNetworkError } from '../sub2api-account-client'
 import { realmVaultDiskFullMessage, realmVaultKeyStoreRefusedMessage } from '../realm-account-vault'
 import type { RealmAccountSiteId } from '../realm-account-service'
 
@@ -369,12 +370,12 @@ export function accountNetworkReason(error: AccountDomainError): NetworkFailureR
   return networkReasons.get(error)
 }
 
-function networkFailure(reason: NetworkFailureReason | null, needsProxyAuth = false): AccountResult<never> {
+function networkFailure(reason: NetworkFailureReason | null, guidance?: 'proxy-auth' | 'network-auth'): AccountResult<never> {
   if (reason === 'serviceUnavailable') {
     return accountErr('SERVER_ERROR', networkFailureMessages.serviceUnavailable, { retryable: true, actionHint: 'retry' })
   }
-  const customerMessage = reason === 'proxy' && needsProxyAuth
-    ? proxyAuthRequiredMessage
+  const customerMessage = guidance === 'network-auth' ? networkAuthenticationMessage
+    : reason === 'proxy' && guidance === 'proxy-auth' ? proxyAuthRequiredMessage
     : reason ? networkFailureMessages[reason] : defaultMessages.NETWORK_ERROR
   const error: AccountDomainError = { code: 'NETWORK_ERROR', customerMessage, retryable: true, actionHint: 'retry' }
   if (reason) networkReasons.set(error, reason)
@@ -401,8 +402,11 @@ export function toAccountFailure(
   if (cause instanceof NewApiAuthenticationError) {
     return accountErr('SESSION_EXPIRED', defaultMessages.SESSION_EXPIRED, { actionHint: 'sign-in' })
   }
+  if (cause instanceof Sub2ApiLoginNetworkError || (cause instanceof NewApiNetworkError && cause.message === networkAuthenticationMessage)) {
+    return networkFailure(cause.reason, 'network-auth')
+  }
   if (cause instanceof NewApiNetworkError) {
-    return networkFailure(cause.reason, cause.message.startsWith(proxyAuthRequiredMessage))
+    return networkFailure(cause.reason, cause.message.startsWith(proxyAuthRequiredMessage) ? 'proxy-auth' : undefined)
   }
   if (cause instanceof RealmAccountError) {
     switch (cause.code) {
@@ -426,7 +430,7 @@ export function toAccountFailure(
       case 'TIMEOUT':
         return networkFailure('timeout')
       case 'NETWORK':
-        return networkFailure(classifyNetworkFailure(cause.cause), isProxyAuthFailure(cause.cause))
+        return networkFailure(classifyNetworkFailure(cause.cause), isProxyAuthFailure(cause.cause) ? 'proxy-auth' : undefined)
       case 'UNSUPPORTED':
       case 'DISABLED':
       case 'OTHER_PACKAGE':

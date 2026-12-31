@@ -28,7 +28,16 @@
  * updater session (the service-status fetch) are not touched.
  */
 
+import { inspectNetworkPagePrefix, isNetworkAuthenticationResponse } from './network-failure'
+
+export interface UpdateCheckObservation {
+  readonly authentication: boolean
+  stop(): void
+}
+
 export interface UpdateRequestGuard {
+  /** 只记这次检查是否遇到认证页。网页被当作 YAML 字符串时，更新器只报版本号缺失。 */
+  observeCheck(): UpdateCheckObservation
   /** 最近一次有更新请求收到响应头或数据的时间（毫秒）；一次都还没有为 null。 */
   lastReceivedAt(): number | null
   /** 包上以来更新请求一共收到了多少字节的响应体（只增不减，调用方自己记起点相减）。 */
@@ -51,6 +60,8 @@ interface TrackedRequest extends EventSource {
 }
 
 interface Response extends EventSource {
+  statusCode?: number
+  headers?: Record<string, string | string[] | undefined>
   listenerCount(event: string): number
 }
 
@@ -90,10 +101,12 @@ function isRequestExecutor(value: unknown): value is RequestExecutor {
 export function createUpdateRequestGuard(executor: unknown, now: () => number = Date.now): UpdateRequestGuard | null {
   if (!isRequestExecutor(executor)) return null
   const open = new Set<TrackedRequest>()
+  let checking: { authentication: boolean } | null = null
   let receivedAt: number | null = null
   let receivedBytes = 0
   const received = () => { receivedAt = now() }
   const track = (request: TrackedRequest) => {
+    const check = checking
     open.add(request)
     const forget = () => { open.delete(request) }
     // Electron's ClientRequest emits 'close' as soon as the request has been sent,
@@ -112,13 +125,34 @@ export function createUpdateRequestGuard(executor: unknown, now: () => number = 
       // 'data' listener here would download a turned-down installer in full, alongside
       // the full download electron-updater falls back to, and its bytes would hide that
       // one stalling.
-      if (!isResponse(response) || response.listenerCount('data') === 0) {
+      if (!isResponse(response)) {
         forget()
         return
       }
+      const status = response.statusCode ?? 0
+      // 更新目录允许正常跳转。只观察实际收到的最终响应，拒绝跳转的错误交给 updater.ts。
+      let inspectBody = check !== null && check === checking && !(status >= 300 && status < 400)
+      if (inspectBody && check) {
+        const type = response.headers?.['content-type']
+        check.authentication = isNetworkAuthenticationResponse(status, Array.isArray(type) ? type[0] : type)
+        inspectBody = !check.authentication
+      }
+      if (response.listenerCount('data') === 0) {
+        forget()
+        return
+      }
+      let pendingPrefix = ''
       response.on('data', (chunk: unknown) => {
         received()
         receivedBytes += chunkBytes(chunk)
+        if (inspectBody && check && check === checking) {
+          const prefix = typeof chunk === 'string' ? chunk.slice(0, 2048)
+            : chunk instanceof Uint8Array ? Buffer.from(chunk.subarray(0, 2048)).toString('utf8') : ''
+          const result = inspectNetworkPagePrefix(status, pendingPrefix + prefix)
+          inspectBody = result === undefined
+          pendingPrefix = inspectBody ? pendingPrefix + prefix : ''
+          check.authentication = result === true
+        }
       })
       response.on('end', forget)
       response.on('close', forget)
@@ -131,6 +165,16 @@ export function createUpdateRequestGuard(executor: unknown, now: () => number = 
     return request
   }
   return {
+    observeCheck() {
+      const check = {
+        authentication: false,
+        stop() {
+          if (checking === check) checking = null
+        },
+      }
+      checking = check
+      return check
+    },
     lastReceivedAt: () => receivedAt,
     receivedBytes: () => receivedBytes,
     abortAll(reason) {

@@ -6,6 +6,20 @@ import { describeInstall, readInstallView } from '../../pages/first-run/install-
 import { agentLooks, blankSnapshot, findAgentToolId, isAgentToolId, toAgentStatus, toAgentTools } from './agents-view'
 
 describe('agents page view', () => {
+  it.each([
+    ['proxy-auth', 'network', '代理需要认证'],
+    ['network-login', 'network', '上网认证'],
+    ['content-mismatch', 'integrity-or-trust', '下载内容不符'],
+  ] as const)('keeps %s and both help actions when the other page started the install', (downloadIssue, reason, title) => {
+    const status = { kind: 'failed', task: 'install', reason, downloadIssue, shortLabel: '', title: '', detail: '' } as const
+    const shown = toAgentStatus(status, 'windows')
+    const view = readInstallView({ phase: 'failed', retryable: true, failureKind: reason, downloadIssue, retryPage: 'agents' } as FirstRunInstallState, true)
+    const home = describeInstall(view!, 'Codex', 'windows')
+    expect(home.title).toContain(title)
+    expect(home.actions.map(({ label }) => label)).toEqual([reason === 'network' ? '去安装' : '重试', '检测网络', '查看步骤'])
+    expect(shown).toMatchObject({ title: home.title, detail: home.detail, downloadIssue })
+  })
+
   it('keeps the update warning and exact installation on a failed retry even without a separate uninstall action', () => {
     const base = blankSnapshot('checking')
     const selected = { updateRequiresUninstall: true, uninstallTargetId: 'ab'.repeat(32), uninstallExternal: false, locationLabel: '用户文件夹\\npm' } as const

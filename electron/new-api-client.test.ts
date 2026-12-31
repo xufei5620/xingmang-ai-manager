@@ -62,7 +62,7 @@ import {
 } from './new-api-client'
 import { buildAccountKeyName, managedCliKeyProfiles } from './catalog'
 import { createRelayEndpointRoutingSnapshot } from './relay-sites'
-import { networkFailureMessages, proxyAuthRequiredMessage } from './network-failure'
+import { networkAuthenticationMessage, networkFailureMessages, proxyAuthRequiredMessage } from './network-failure'
 import { accountKeyEnableExpiredMessage, accountKeyEnableUsedUpMessage, buildManagedCliKeyLimitUpdate, managedKeyStoppedMessage, resolveManagedCliKeyLimits } from './account-key-quota'
 import { matchAccountErrorMessage } from '../src/renderer-v2/features/auth/account-errors'
 import { classifyOperationError } from '../src/renderer-v2/operation-error'
@@ -912,7 +912,8 @@ describe('login failures', () => {
     const error = await client.login({ username: 'tester', password: 'private-password' }).catch((cause: unknown) => cause)
     expect(error).toBeInstanceOf(NewApiNetworkError)
     expect(error).toMatchObject({ reason })
-    expect((error as Error).message).toContain(networkFailureMessages[reason])
+    if (reason === 'intercepted') expect((error as Error).message).toBe(networkAuthenticationMessage)
+    else expect((error as Error).message).toContain(networkFailureMessages[reason])
     expect(String(error)).not.toContain('private-password')
     expect(client.isAuthenticated()).toBe(false)
   })
@@ -927,14 +928,14 @@ describe('login failures', () => {
   it.each([
     ['a 407 answer whose body then fails', () => vi.fn<NewApiFetch>().mockImplementation(async () => proxyAuthAnswer())],
     ['a challenge Chromium cannot answer', () => vi.fn<NewApiFetch>().mockRejectedValue(new Error('net::ERR_PROXY_AUTH_UNSUPPORTED'))],
-  ])('says the proxy wants a user name and password for %s, still as a proxy failure', async (_label, makeFetch) => {
+  ])('offers network authentication for %s, still as a proxy failure', async (_label, makeFetch) => {
     const fetchImpl = makeFetch()
     const retryOffProxy = vi.fn(async () => false)
     const client = createNewApiClient({ baseUrl: testBaseUrl, fetchImpl, retryOffProxy })
     const error = await client.login({ username: 'tester', password: 'private-password' }).catch((cause: unknown) => cause)
     expect(error).toBeInstanceOf(NewApiNetworkError)
     expect(error).toMatchObject({ reason: 'proxy' })
-    expect((error as Error).message).toBe(`${proxyAuthRequiredMessage}（账号登录请求失败）`)
+    expect((error as Error).message).toBe(networkAuthenticationMessage)
     expect((error as Error).message).not.toContain(networkFailureMessages.proxy)
     // 归类没变：照旧问一句要不要改直连再发。
     expect(retryOffProxy).toHaveBeenCalledWith(expect.objectContaining({ reason: 'proxy' }))
@@ -947,6 +948,12 @@ describe('login failures', () => {
     expect(error).toMatchObject({ reason: 'proxy' })
     expect((error as Error).message).toContain(networkFailureMessages.proxy)
     expect((error as Error).message).not.toContain(proxyAuthRequiredMessage)
+  })
+
+  it('keeps proxy authentication guidance unchanged outside login', async () => {
+    const fetchImpl = vi.fn<NewApiFetch>().mockImplementation(async () => proxyAuthAnswer())
+    const client = createNewApiClient({ baseUrl: testBaseUrl, fetchImpl })
+    await expect(client.getStatus()).rejects.toMatchObject({ reason: 'proxy', message: expect.stringContaining(proxyAuthRequiredMessage) })
   })
 
   it('names the timeout rather than leaving an aborted login unexplained', async () => {
@@ -968,7 +975,7 @@ describe('login failures', () => {
     const error = await client.login({ username: 'tester', password: 'private-password' }).catch((cause: unknown) => cause)
     expect(error).toBeInstanceOf(NewApiNetworkError)
     expect(error).toMatchObject({ reason: 'intercepted' })
-    expect((error as Error).message).toContain(networkFailureMessages.intercepted)
+    expect((error as Error).message).toBe(networkAuthenticationMessage)
     expect(client.isAuthenticated()).toBe(false)
   })
 

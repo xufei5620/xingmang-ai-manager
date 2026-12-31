@@ -34,6 +34,22 @@ function renderConversation(patch: Partial<PendingConversationProps>): string {
 }
 
 describe('install bar', () => {
+  it.each([
+    ['proxy-auth', 'network', '代理需要认证'],
+    ['network-login', 'network', '上网认证'],
+    ['content-mismatch', 'damaged', '下载内容不符'],
+  ] as const)('offers network checks and local steps for %s on the home bar and waiting card', (downloadIssue, failure, title) => {
+    const view = { status: 'failed', failure, downloadIssue, percent: null } as const
+    const installActions = { ...actions, onCheckNetwork: nothing }
+    const bar = renderToStaticMarkup(<InstallBar target={target} view={view} platform="windows" actions={installActions} />)
+    for (const html of [bar, renderConversation({ install: view, installActions })]) {
+      expect(html).toContain(title)
+      expect(html).toContain('>检测网络</button>')
+      expect(html).toContain('>查看步骤</button>')
+      expect(html).not.toMatch(/网络连接中断|安装文件不完整|已清理/)
+    }
+  })
+
   it('explains the free space needed before a DeepSeek install on the home bar and pending card', () => {
     for (const [view, title, label] of [
       [{ status: 'missing' }, '本机尚未安装 DeepSeek', '安装'],

@@ -8,6 +8,18 @@ import { customerSentence, describeInstallFailure, keepForward, phaseChange, pro
 const codex = { kind: 'cli', provider: 'codex' } as const
 
 describe('install progress', () => {
+  it.each([
+    ['HTTP 407', 'proxy-auth', '代理需要认证'],
+    ['unexpected redirect', 'network-login', '上网认证'],
+    ['EINTEGRITY', 'content-mismatch', '下载内容不符'],
+  ])('keeps the download issue on agent installs and updates (%s)', (raw, downloadIssue, explanation) => {
+    for (const task of ['install', 'update'] as const) {
+      const failure = describeInstallFailure(new Error(raw + ' private'), task, codex)
+      expect(failure).toMatchObject({ downloadIssue, detail: expect.stringContaining(explanation) })
+      expect(failure.detail).not.toMatch(/private|EINTEGRITY|407|已清理/)
+    }
+  })
+
   it('keeps desktop verification cancellable until the installer takes over', () => {
     expect(phaseChange('queued')).toEqual({ kind: 'waiting', step: 'download', percent: null })
     expect(phaseChange('checking')).toEqual({ kind: 'running', step: 'download', percent: null })

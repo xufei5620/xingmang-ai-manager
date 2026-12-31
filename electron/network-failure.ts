@@ -100,6 +100,13 @@ export function isNetworkAuthenticationResponse(status: number, contentType?: st
   return isHtmlContentType(contentType) || (typeof body === 'string' && /^\s*<(?:!doctype\s+html|html|head|body|form)(?=[\s>])/i.test(body.slice(0, maxTextLength)))
 }
 
+/** 没给网页类型时，开头的标签可能分几次到达。只等可能是标签的短前缀，JSON 和版本清单的首字节直接放行。 */
+export function inspectNetworkPagePrefix(status: number, prefix: string): boolean | undefined {
+  if (isNetworkAuthenticationResponse(status, null, prefix)) return true
+  if (prefix.length < 128 && /^\s*(?:<(?:!doctype\s+[a-z]*|!?[a-z]*))?$/i.test(prefix)) return undefined
+  return false
+}
+
 // Chromium's own spellings of "the proxy wanted credentials": a challenge with
 // a scheme it cannot answer, or no Proxy-Authenticate header at all, rejects
 // with ERR_PROXY_AUTH_UNSUPPORTED (seen in Electron 45.1.0);

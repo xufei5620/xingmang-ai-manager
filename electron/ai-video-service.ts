@@ -20,8 +20,8 @@ import type { AiVideoTaskStore, FinishedAiVideoAsset, StoredAiVideoTask } from '
 import { observeAiOperation, type AiOperationStartedObserver } from './ai-operation-lifecycle'
 import type { AiOperationProgressObserver, AiOperationProgressUpdate } from './ai-operation-progress'
 import { reportRelayAnswer, reportRelayDispatch } from './relay-request-id'
-import { aiVideoDiskFullMessage, aiVideoTaskRecordLostPrefix, aiVideoUnconfirmedSubmissionMessage } from './ai-video-submission'
-import { isServiceUnavailableResponse, networkFailureMessages } from './network-failure'
+import { aiVideoDiskFullMessage, aiVideoInterceptedSubmissionMessage, aiVideoTaskRecordLostPrefix, aiVideoUnconfirmedSubmissionMessage } from './ai-video-submission'
+import { isNetworkAuthenticationFailure, isNetworkAuthenticationResponse, isServiceUnavailableResponse, networkAuthenticationMessage, networkFailureMessages, proxyAuthRequiredStatus } from './network-failure'
 import { AiRequestQuotaError, resolveAiRequestQuota } from './ai-request-quota'
 import { isMediaModerationRefusal } from './ai-media-moderation'
 import { matchRelayQuotaFailureMessage } from './relay-quota-failure'
@@ -253,8 +253,8 @@ export function videoUploadAllowanceMs(bodyBytes: number): number {
   return Math.ceil(bodyBytes / SLOWEST_UPLOAD_BYTES_PER_SECOND * 1_000)
 }
 
-function ambiguousVideoSubmission(): Error {
-  return new Error(aiVideoUnconfirmedSubmissionMessage)
+function ambiguousVideoSubmission(intercepted = false): Error {
+  return new Error(intercepted ? aiVideoInterceptedSubmissionMessage : aiVideoUnconfirmedSubmissionMessage)
 }
 
 /**
@@ -326,7 +326,7 @@ async function defaultVideoDnsLookup(hostname: string): Promise<readonly string[
   return (await nodeLookup(hostname, { all: true, verbatim: true })).map((entry) => entry.address)
 }
 
-async function responseJson(response: Response, guard?: ResponseBodyGuard, strictRejection = false): Promise<Record<string, unknown>> {
+async function readVideoResponseText(response: Response, guard?: ResponseBodyGuard, strictRejection = false): Promise<string> {
   const bytes = await readBoundedBytes(response, MAXIMUM_JSON_BYTES, '视频接口响应', guard)
   if (strictRejection) {
     const length = response.headers.get('content-length')
@@ -335,14 +335,22 @@ async function responseJson(response: Response, guard?: ResponseBodyGuard, stric
       throw new Error('视频接口返回数据不完整')
     }
   }
+  return bytes.toString('utf8')
+}
+
+function parseVideoResponse(text: string): Record<string, unknown> {
   let payload: unknown
   try {
-    payload = JSON.parse(bytes.toString('utf8')) as unknown
+    payload = JSON.parse(text) as unknown
   } catch {
     throw new Error('视频接口返回的不是有效 JSON')
   }
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw new Error('视频接口返回数据不完整')
   return payload as Record<string, unknown>
+}
+
+async function responseJson(response: Response, guard?: ResponseBodyGuard): Promise<Record<string, unknown>> {
+  return parseVideoResponse(await readVideoResponseText(response, guard))
 }
 
 /** 回退后，只有完整且明确的拒单才允许再次付费。不能凭 4xx 忽略任务回执。 */
@@ -1093,11 +1101,11 @@ function createVideoQueue(options: AiVideoServiceOptions) {
         return false
       }
     }
-    const unclearSubmission = async (): Promise<Error> => {
+    const unclearSubmission = async (intercepted = false): Promise<Error> => {
       check?.()
       // 磁盘满、文件被占这类多半一会儿就过去：这时补写进去，重开以后主进程自己就能照实说「结果不明」。
       if (unrecorded && operation.userId) await options.tasks.markUnconfirmed(operation.userId, requestId).catch(() => undefined)
-      return ambiguousVideoSubmission()
+      return ambiguousVideoSubmission(intercepted)
     }
     active.set(key, operation)
     const settled = observeAiOperation(options.onRequestStarted)
@@ -1200,7 +1208,7 @@ function createVideoQueue(options: AiVideoServiceOptions) {
         try { progress?.onSubmissionUnrecorded?.() } catch { /* the page's copy is a fallback; it must not stop paid work */ }
       }
       reportRelayDispatch(progress, true)
-      let submitted: { response: Response; payload?: Record<string, unknown> }
+      let submitted: { response: Response; payload?: Record<string, unknown>; intercepted?: boolean }
       try {
         const headers: Record<string, string> = {
           Accept: 'application/json',
@@ -1213,13 +1221,19 @@ function createVideoQueue(options: AiVideoServiceOptions) {
           headers,
           body: requestBody,
         }, operation.controller.signal, async (response, guard) => {
+          if (isNetworkAuthenticationResponse(response.status)) {
+            discardResponseBody(response.body)
+            return { response, intercepted: true }
+          }
+          let text: string | undefined
           try {
-            return { response, payload: await responseJson(response, { signal: guard.signal }, options.afterTakeover && !response.ok) }
+            text = await readVideoResponseText(response, { signal: guard.signal }, options.afterTakeover && !response.ok)
+            return { response, payload: parseVideoResponse(text) }
           } catch (error) {
             // Once headers arrive even a network read error is not proof the
             // POST was unsent. The strict queue keeps the hold on a bad body.
             if (operation.controller.signal.aborted) throw error
-            return { response }
+            return { response, intercepted: isNetworkAuthenticationResponse(response.status, response.headers.get('content-type'), text) }
           }
         }, false, requestBytes, { assertCurrent: check })
       } catch (error) {
@@ -1234,12 +1248,20 @@ function createVideoQueue(options: AiVideoServiceOptions) {
           await forgetSubmission()
           throw new Error(networkFailureMessages[unsent])
         }
-        throw await unclearSubmission()
+        throw await unclearSubmission(isNetworkAuthenticationFailure(error))
       }
       check?.()
       const { response } = submitted
+      // 只有代理明确回了 407 才能放开这一单。登录网页和跳转都可能出现在服务端收单以后。
+      if (response.status === proxyAuthRequiredStatus) {
+        operation.dispatched = false
+        reportRelayDispatch(progress, false)
+        await forgetSubmission()
+        throw new Error(networkAuthenticationMessage)
+      }
       // 提交这一下就是扣费那一下；画布跑完按这个号到用量记录里对实扣（画布完善第 2b 条第 3 步）。
       reportRelayAnswer(progress, response.headers)
+      if (submitted.intercepted) throw await unclearSubmission(true)
       const payload = submitted.payload
       // A timeout, conflicting receipt or unfamiliar response cannot authorize
       // another purchase. Only a definite rejection clears the strict hold.

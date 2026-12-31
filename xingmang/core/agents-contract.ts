@@ -1,5 +1,5 @@
 import type { UiResult, UiUnsubscribe } from './common'
-import type { FirstRunDiskSpace, FirstRunInstallFailureKind } from './first-run-contract'
+import type { FirstRunDiskSpace, FirstRunInstallFailureKind, InstallDownloadIssue } from './first-run-contract'
 
 /** AI 智能体页的工具。命令行和桌面端各算一个。 */
 export const AGENT_TOOL_IDS = [
@@ -47,6 +47,7 @@ export interface AgentToolFailure {
   readonly installed?: true
   /** 认不出是哪一类时不给，用下面三句。 */
   readonly reason?: AgentInstallFailureReason
+  readonly downloadIssue?: InstallDownloadIssue
   /** 安装被账号条件拦下时，两页都先去解决同一件事。 */
   readonly actionHint?: 'sign-in' | 'topup'
   /** 首页重试已判明是网络超时。不能只凭 network 把它写成连接中断。 */

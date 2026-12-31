@@ -28,6 +28,7 @@ export interface HostConversationProps {
   onNewConversation(): void
   onRecharge(): void
   onOpenDisabledKeys(): void
+  onOpenNetworkSettings?(): void
   onSignIn(): void
   /** 去安装、配置 AI 的那一页。 */
   onOpenAgents(): void
@@ -154,6 +155,7 @@ function ConversationVisit(props: HostConversationProps) {
       answeringRequestId={view?.answeringRequestId}
       questionLog={view?.questionLog}
       rechargedBalanceLabel={view?.rechargedBalanceLabel}
+      canOpenNetworkSettings={!!props.onOpenNetworkSettings}
       diffs={view?.diffs ?? {}}
       isSystemOpenable={legacySystemOpenable}
       composer={{
@@ -196,6 +198,7 @@ function ConversationVisit(props: HostConversationProps) {
             case 'recharge': return props.onRecharge()
             case 'reload-models': return submitOnce(chat.reloadCatalog)
             case 'enable-key': return props.onOpenDisabledKeys()
+            case 'network-settings': return props.onOpenNetworkSettings?.()
             case 'install':
             case 'configure': return props.onOpenAgents()
             case 'sign-in': return props.onSignIn()

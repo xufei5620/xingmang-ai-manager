@@ -100,11 +100,12 @@ export function describeInstallFailure(error: unknown, task: 'install' | 'update
   const { kind } = failure
   // 首页不做的（更新、桌面应用），安装服务自己写的往往更具体，例如先关掉它再装；说得清楚就用它的。
   const onHomePage = task === 'install' && (target.kind === 'cli' || target.kind === 'deepseek')
-  const ownWords = !onHomePage && (kind === 'antivirus-or-permission' || kind === 'integrity-or-trust' || kind === 'file-access' || kind === 'file-busy')
+  const ownWords = !failure.downloadIssue && !onHomePage && (kind === 'antivirus-or-permission' || kind === 'integrity-or-trust' || kind === 'file-access' || kind === 'file-busy')
     ? customerSentence(error, '') : ''
   if (kind === 'unknown' || ownWords) {
     return { ...unfinished, detail: failure.message ?? (ownWords || customerSentence(error, '原因已写入运行日志。请重试，如仍未完成，请联系客服。')) }
   }
   const reason: AgentInstallFailureReason = failure.retryable === false ? 'administrator-required' : kind
-  return { ...unfinished, reason, detail: reason === 'administrator-required' ? administratorRequiredMessage : installFailureMessages[kind] }
+  const detail = reason === 'administrator-required' ? administratorRequiredMessage : failure.message ?? installFailureMessages[kind]
+  return { ...unfinished, reason, detail, ...(failure.downloadIssue ? { downloadIssue: failure.downloadIssue } : {}) }
 }

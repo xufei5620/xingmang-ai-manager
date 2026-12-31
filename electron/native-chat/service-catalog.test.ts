@@ -1,5 +1,6 @@
 import fc from 'fast-check'
 import { describe, expect, it, vi } from 'vitest'
+import { networkAuthenticationMessage } from '../network-failure'
 import { createNativeChatCatalog, type NativeChatCatalogDeps } from './service-catalog'
 import type { ChatUpdateDefaultsInput } from '../ui-bridge/core/chat-contract'
 import type { UiAccountLease } from '../ui-bridge/core/common'
@@ -367,6 +368,7 @@ describe('native chat catalog', () => {
   })
 
   it.each([
+    ['NETWORK_ERROR', networkAuthenticationMessage],
     ['MODEL_UNAVAILABLE', '当前账号不能使用这个分组，请换一个分组或模型后重试。'],
     ['TOOL_NOT_CONFIGURED', '当前账号的密钥已失效，重新发送后将自动更换新密钥'],
     ['TOOL_NOT_CONFIGURED', '对话用的 API Key 被你停用了'],
@@ -375,7 +377,7 @@ describe('native chat catalog', () => {
     listAccountModels.mockRejectedValue(new NativeChatAdapterError(code, message))
     const list = await service.listProviders()
     expect(list.ok && list.data.providers.map(p => p.unavailableReason)).toEqual([message, message, message])
-    for (const [wrongCode, wrongMessage] of [[code, message + ' private'], ['NETWORK_ERROR', message]]) {
+    for (const [wrongCode, wrongMessage] of [[code, message + ' private'], [code === 'NETWORK_ERROR' ? 'PROVIDER_UNAVAILABLE' : 'NETWORK_ERROR', message]]) {
       service.forget()
       listAccountModels.mockRejectedValue(new NativeChatAdapterError(wrongCode, wrongMessage))
       const invalid = await service.listProviders()

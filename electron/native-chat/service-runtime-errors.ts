@@ -1,7 +1,10 @@
 import { modelProbeFailure } from '../ai-request-quota'
 import { ChatKeyDisabledError, chatKeyDisabledMessage } from '../new-api-client'
 import { modelProbeFailurePrefix, relayQuotaFailureMessages } from '../relay-quota-failure'
-import { classifyNetworkFailure, networkFailureCode, networkFailureMessages } from '../network-failure'
+import {
+  classifyNetworkFailure, isNetworkAuthenticationFailure, isNetworkAuthenticationResponse,
+  networkAuthenticationMessage, networkFailureCode, networkFailureMessages,
+} from '../network-failure'
 import type { UiAccountLease } from '../ui-bridge/core/common'
 import { ServiceFault } from './service-scope'
 import { describeChatQuota, mapErrorToNativeChatError, NativeChatAdapterError, type NativeChatErrorCode, type NativeChatQuotaContext } from './types'
@@ -48,6 +51,16 @@ export function safeAccountError(error: unknown, quotaContext?: NativeChatQuotaC
   }
   const message = error instanceof Error ? error.message : typeof error === 'string' ? error : ''
   const code = error && typeof error === 'object' && 'code' in error ? error.code : undefined
+  const start = message.indexOf(modelProbeFailurePrefix)
+  const probe = start < 0 ? null : /^\s*(\d{3})(?!\d)/.exec(message.slice(start + modelProbeFailurePrefix.length))
+  const status = probe ? Number(probe[1]) : error && typeof error === 'object'
+    ? ('statusCode' in error ? error.statusCode : 'status' in error ? error.status : undefined) : undefined
+  if (message === networkAuthenticationMessage || isNetworkAuthenticationFailure(error)
+    || (typeof status === 'number' && isNetworkAuthenticationResponse(status))) {
+    return new NativeChatAdapterError('NETWORK_ERROR', networkAuthenticationMessage, {
+      customerMessage: networkAuthenticationMessage, retryable: true, actionHint: 'retry',
+    })
+  }
   const refusal = modelProbeFailure(error, quotaContext && (quotaContext.siteId === 'api' ? 'sub2api' : 'new-api'))
   if (refusal?.kind === 'group' || refusal?.kind === 'empty') {
     return new NativeChatAdapterError('MODEL_UNAVAILABLE', refusal.message, { customerMessage: refusal.message })
@@ -69,8 +82,6 @@ export function safeAccountError(error: unknown, quotaContext?: NativeChatQuotaC
       customerMessage: networkFailureMessages.offline, retryable: true, actionHint: 'retry',
     })
   }
-  const start = message.indexOf(modelProbeFailurePrefix)
-  const probe = start < 0 ? null : /^\s*(\d{3})(?!\d)/.exec(message.slice(start + modelProbeFailurePrefix.length))
   const normalized = mapErrorToNativeChatError(probe ? { statusCode: Number(probe[1]), message } : error,
     { fallbackCode: 'PROVIDER_UNAVAILABLE', quotaContext })
   if (normalized.code === 'TOOL_NOT_CONFIGURED' && normalized.customerMessage === relayQuotaFailureMessages.keyInvalid) return invalidKeyError()

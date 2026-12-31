@@ -40,7 +40,7 @@ export interface ToolInstallRun {
 }
 
 /** 两页上一次没装成的原因。只留在内存里，重开软件就没有了。 */
-export type ToolInstallFailure = Pick<AgentToolFailure, 'reason' | 'detail' | 'diskSpace' | 'networkTimeout' | 'actionHint'> & {
+export type ToolInstallFailure = Pick<AgentToolFailure, 'reason' | 'detail' | 'diskSpace' | 'networkTimeout' | 'downloadIssue' | 'actionHint'> & {
   readonly fromHome?: boolean
 }
 

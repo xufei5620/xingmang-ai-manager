@@ -1,8 +1,93 @@
 import { describe, expect, it } from 'vitest'
+import { fetchNpmPackageReleaseMetadata } from '../cli-install-service'
+import { describeNodeInstallFailure, fetchNodeRuntimeText } from '../node-runtime'
 import { windowsElevationCancelledMessage, windowsElevationDeniedMessage } from '../windows-elevation'
 import { administratorRequiredMessage, classifyInstallFailure, describeDiskSpace } from './install-failure'
 
 describe('classifyInstallFailure', () => {
+  it.each([
+    ['proxy-auth', new Error('npm 官方源 HTTP 407')],
+    ['proxy-auth', { stderr: 'npm error code E407' }],
+    ['proxy-auth', new TypeError('fetch failed', { cause: new Error('net::ERR_PROXY_AUTH_REQUESTED') })],
+    ['network-login', new TypeError('fetch failed', { cause: new Error('unexpected redirect') })],
+    ['network-login', new Error('Node.js 下载重定向到了未经批准的 HTTPS 主机')],
+    ['network-login', new Error('HTTP 511')],
+    ['content-mismatch', new Error('npm error code EINTEGRITY')],
+    ['content-mismatch', new Error('Node.js 安装包 SHA-256 校验失败')],
+    ['content-mismatch', new Error('npm 镜像的完整依赖图、版本或 SHA-512 与官方源不一致')],
+  ])('distinguishes a download issue for %s (%#)', (downloadIssue, error) => {
+    expect(classifyInstallFailure(error)).toMatchObject({
+      restart: false, kind: downloadIssue === 'content-mismatch' ? 'integrity-or-trust' : 'network', downloadIssue,
+    })
+  })
+
+  it.each([
+    ['proxy-auth', 407, 'text/html', '<html>private</html>'],
+    ['network-login', 403, 'text/html', '<html>private</html>'],
+    ['network-login', 200, 'text/html', '<html><form>private</form></html>'],
+    ['network-login', 200, 'text/plain', '<!DOCTYPE html><html>private</html>'],
+    ['content-mismatch', 200, 'application/json', '{"name":"private"}'],
+  ] as const)('classifies a refused metadata response as %s without exposing the body or following a redirect (%#)', async (downloadIssue, status, type, body) => {
+    let requests = 0
+    const fetchMock: typeof fetch = async (_input, init) => {
+      requests += 1
+      expect(init?.redirect).toBe('error')
+      return new Response(body, { status, headers: { 'content-type': type } })
+    }
+    const error = await fetchNpmPackageReleaseMetadata('https://registry.npmjs.org', 'sample', 'latest', fetchMock).catch((caught: unknown) => caught)
+    expect(error).toBeInstanceOf(Error)
+    expect(String(error)).not.toContain('private')
+    expect(requests).toBe(1)
+    expect(classifyInstallFailure(error)).toMatchObject({ downloadIssue })
+  })
+
+  it.each([401, 403])('recognizes a login page on Node metadata HTTP %i without reading the challenge', async status => {
+    const url = 'https://nodejs.org/dist/index.json'
+    const fetchMock: typeof fetch = async () => new Response('<html>private</html>', { status, headers: { 'content-type': 'text/html' } })
+    const error = await fetchNodeRuntimeText(fetchMock, url, 'index').catch((caught: unknown) => caught)
+    expect(String(error)).not.toContain('private')
+    expect(classifyInstallFailure(describeNodeInstallFailure([error]))).toMatchObject({ downloadIssue: 'network-login' })
+  })
+
+  it('keeps the original Node download allowlist and reports the refused hop without exposing the location', async () => {
+    const urls: string[] = []
+    const fetchMock: typeof fetch = async (input, init) => {
+      urls.push(String(input))
+      expect(init?.redirect).toBe('manual')
+      return new Response(null, { status: 302, headers: { location: 'https://portal.invalid/login?private' } })
+    }
+    const url = 'https://nodejs.org/dist/index.json'
+    const error = await fetchNodeRuntimeText(fetchMock, url, 'index').catch((caught: unknown) => caught)
+    expect(urls).toEqual([url])
+    expect(String(error)).toContain('未经批准')
+    const message = describeNodeInstallFailure([error])
+    expect(message).not.toMatch(/portal|private/)
+    expect(classifyInstallFailure(message)).toMatchObject({ downloadIssue: 'network-login' })
+  })
+
+  it('does not mislabel a local trust failure, proxy outage or server error as an authentication challenge', () => {
+    expect(classifyInstallFailure('安装目录被重定向')).not.toHaveProperty('downloadIssue')
+    for (const message of ['HTTP 401', 'HTTP 403', 'HTTP 503', 'net::ERR_PROXY_CONNECTION_FAILED', '本机数字签名校验失败', '安装包在执行前 SHA-256 校验失败']) {
+      expect(classifyInstallFailure(new Error(message, { cause: new Error('HTTP 407') }))).not.toHaveProperty('downloadIssue')
+    }
+  })
+
+  it('does not replace a later installer verdict with an earlier proxy challenge', () => {
+    const message = '镜像源：HTTP 407；官方源：Windows Installer 安装失败（错误 1603）。'
+    expect(classifyInstallFailure(message)).toEqual({ restart: false, kind: 'unknown', message: '请重启电脑后重试。' })
+  })
+
+  it('names the failed source rather than an earlier proxy challenge in the combined code list', () => {
+    const message = '国内 npm 镜像：npm 安装失败；npm 官方源：下载源出错（错误码 E407、E503）。'
+    expect(classifyInstallFailure(message)).toEqual({ restart: false, kind: 'network' })
+  })
+
+  it('keeps a 407 distinct from login pages when an installer receives just a status field', () => {
+    for (const error of [{ status: 407 }, { statusCode: 407 }, { cause: { status: 407 } }]) {
+      expect(classifyInstallFailure(error)).toMatchObject({ kind: 'network', downloadIssue: 'proxy-auth' })
+    }
+  })
+
   it.each([
     ['network', new Error('npm 官方源：无法解析下载源地址（错误码 ENOTFOUND）')],
     ['network', new Error('Claude Code 安装失败：安装前需先在 npm 官方源核对安装清单，此步骤连接失败。请更换网络（如手机热点）后重试。')],

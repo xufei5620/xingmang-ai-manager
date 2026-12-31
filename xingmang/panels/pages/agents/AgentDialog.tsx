@@ -3,6 +3,7 @@ import { classNames } from '../../ui/class-names'
 import { Button, IconButton } from '../../ui/controls'
 import { Dialog } from '../../ui/Dialog'
 import { Icon } from '../../ui/Icon'
+import { DownloadSteps } from '../first-run/InstallButtons'
 import { SettingsSubdialog } from '../settings/SettingsSubdialog'
 import { ChoiceButton, DeepSeekAlternative, ProgressBar } from './AgentParts'
 import { agentChatProvider, deepSeekDesktopNotice, describeProgress, describeStatus, installLabel, installSpaceHint, installStepsFor, isBusy, requiresManualInstall, sameUninstallTarget, sameUpdateTarget, spaceAfter, updateTargetId } from './agents-state'
@@ -260,7 +261,15 @@ export function AgentDialog(props: AgentDialogProps) {
       case 'failed': return (
         <div className="agents-card agents-message failed" role="alert">
           <Icon name="circle-alert" size={21} />
-          <div><b>{status.title}</b><p>{status.detail}</p>{deepSeekDesktop && !status.installed && status.retryLabel && <p>{deepSeekDesktopNotice}</p>}</div>
+          <div>
+            <b>{status.title}</b>
+            <p>{status.detail}</p>
+            {status.downloadIssue && <div className="install-download-help">
+              {props.onCheckNetwork && <Button onClick={props.onCheckNetwork}>检测网络</Button>}
+              <DownloadSteps key={status.downloadIssue} issue={status.downloadIssue} />
+            </div>}
+            {deepSeekDesktop && !status.installed && status.retryLabel && <p>{deepSeekDesktopNotice}</p>}
+          </div>
         </div>
       )
       case 'not-installed': {

@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ChatKeyQuotaExhaustedError, type ResolvedChatCredential } from '../chat-credential-coordinator'
 import { bundledDeepSeekCodexModelCatalogSource, readBundledCodexModelCatalog } from '../codex-model-catalog'
 import type { CodexhostHost } from '../codexhost-host'
-import { networkFailureMessages } from '../network-failure'
+import { networkAuthenticationMessage, networkFailureMessages } from '../network-failure'
 import { ChatKeyDisabledError, NewApiNetworkError } from '../new-api-client'
 import { relayQuotaFailureMessages } from '../relay-quota-failure'
 import { requireRelaySite, type RelayEndpointId } from '../relay-sites'
@@ -302,14 +302,8 @@ describe('native chat runtime', () => {
     expect([codex?.windowsExecutionMode, claude?.windowsExecutionMode]).toEqual(['trusted-only', 'trusted-only'])
   })
 
-  it.each([
-    ['codex', '/responses'], ['claude', '/v1/messages'], ['dsh', '/chat/completions'],
-  ] as const)('forwards one %s request through a real local gateway with a fake transport and rejects late requests', async (provider, suffix) => {
-    const localFetch = globalThis.fetch
-    const unexpected = vi.fn(async () => { throw new Error('outbound fetch disabled') })
-    vi.stubGlobal('fetch', unexpected)
+  async function localGateway(provider: ServiceProviderId) {
     const f = fixture(provider)
-    f.fetchImpl.mockImplementation(async () => Response.json({ id: 'ok' }))
     const turnGate = createLoopbackTurnGate()
     const gateway = provider === 'claude'
       ? await startClaudeLoopbackGateway({
@@ -320,6 +314,59 @@ describe('native chat runtime', () => {
         : await startDeepSeekLoopbackGateway({
           turnGate, resolveUpstream: () => f.deepseek!.resolveUpstream({ purpose: 'request', modelId: f.turn.modelId }),
         })
+    return { f, turnGate, gateway }
+  }
+
+  const gatewayPaths = [
+    ['codex', '/responses'], ['claude', '/v1/messages'], ['dsh', '/chat/completions'],
+  ] as const
+
+  it.each(gatewayPaths)('rejects network authentication pages before the %s tool sees them', async (provider, suffix) => {
+    const localFetch = globalThis.fetch
+    vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('outbound fetch disabled') }))
+    const { f, turnGate, gateway } = await localGateway(provider)
+    try {
+      await f.runtime.beginTurn(f.turn)
+      turnGate.openTurn(f.turn.requestId)
+      const html = '<!doctype html><html>private-portal: 请先登录，用户额度不足</html>'
+      const cases = [
+        new Response(html, { headers: { 'content-type': 'text/html' } }),
+        new Response(html, { status: 403, headers: { 'content-type': 'text/html' } }),
+        new Response(html, { status: 401 }),
+        new Response(html, { headers: { 'content-type': 'application/json' } }),
+        new Response(null, { status: 302, headers: { location: 'https://private-portal.invalid/' } }),
+        new Response(new ReadableStream({ start(controller) { controller.error(new Error('private-portal')) } }), { status: 407 }),
+        new Error('net::ERR_PROXY_AUTH_REQUESTED'),
+        new TypeError('fetch failed', { cause: new Error('unexpected redirect') }),
+      ]
+      for (const response of cases) {
+        if (response instanceof Error) f.fetchImpl.mockRejectedValueOnce(response)
+        else f.fetchImpl.mockResolvedValueOnce(response)
+        const result = await localFetch(gateway.baseUrl + suffix, {
+          method: 'POST', headers: { authorization: 'Bearer ' + gateway.token, 'content-type': 'application/json' },
+          redirect: 'error', signal: AbortSignal.timeout(5000), body: JSON.stringify({ model: f.turn.modelId, messages: [] }),
+        })
+        expect.soft(result.ok).toBe(false)
+        expect.soft(result.headers.get('x-should-retry')).toBe('false')
+        const failure = 'getLastObservedFailure' in gateway ? gateway.getLastObservedFailure('message') : gateway.getLastUpstreamError()
+        expect.soft(failure).toMatchObject({ code: 'NETWORK_ERROR', message: networkAuthenticationMessage })
+        expect.soft(JSON.stringify(failure) + await result.text()).not.toContain('private-portal')
+      }
+      expect(f.fetchImpl).toHaveBeenCalledTimes(cases.length)
+      expect(f.fetchImpl.mock.calls.every(([, init]) => init?.redirect === (provider === 'dsh' ? 'manual' : 'error'))).toBe(true)
+    } finally {
+      f.runtime.endTurn(f.turn.requestId)
+      await gateway.close()
+      await f.runtime.adapter.close()
+    }
+  })
+
+  it.each(gatewayPaths)('forwards one %s request through a real local gateway with a fake transport and rejects late requests', async (provider, suffix) => {
+    const localFetch = globalThis.fetch
+    const unexpected = vi.fn(async () => { throw new Error('outbound fetch disabled') })
+    vi.stubGlobal('fetch', unexpected)
+    const { f, turnGate, gateway } = await localGateway(provider)
+    f.fetchImpl.mockImplementation(async () => Response.json({ id: 'ok' }))
     try {
       expect(new URL(gateway.baseUrl).hostname).toBe('127.0.0.1')
       const headers = { authorization: 'Bearer ' + gateway.token, 'content-type': 'application/json' }
@@ -973,6 +1020,24 @@ describe('native chat runtime', () => {
     expect(data?.code).toBe(code)
     expect(data?.actionHint).toBe(actionHint)
     expect(f.runtime.getSensitiveValues()).toEqual([])
+  })
+
+  it.each([
+    new NewApiNetworkError('intercepted', 'private-portal'),
+    new Error('net::ERR_PROXY_AUTH_REQUESTED'),
+    new Error('模型查询失败，服务返回 407：请先登录 private-portal'),
+    { statusCode: 407, message: 'private-portal' },
+  ])('keeps network authentication separate from account failures while preparing a turn: %j', async cause => {
+    const f = fixture()
+    f.resolveCredential.mockRejectedValueOnce(cause)
+    const error = await f.runtime.beginTurn(f.turn).then(() => null, mapErrorToNativeChatError)
+    expect(error).toMatchObject({
+      code: 'NETWORK_ERROR', customerMessage: networkAuthenticationMessage,
+    })
+    expect(mapErrorToNativeChatError(error)).toEqual(error)
+    expect(safeAccountError(safeAccountError(cause)).customerMessage).toBe(error?.customerMessage)
+    expect(JSON.stringify(error)).not.toContain('private-portal')
+    expect(f.fetchImpl).not.toHaveBeenCalled()
   })
 
   it.each([

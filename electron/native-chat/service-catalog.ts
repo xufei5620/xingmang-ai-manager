@@ -24,7 +24,7 @@ import type {
   ChatProviderOptionsSnapshot,
   ChatUpdateDefaultsInput,
 } from '../ui-bridge/core/chat-contract'
-import { networkFailureMessages } from '../network-failure'
+import { networkAuthenticationMessage, networkFailureMessages } from '../network-failure'
 import { chatKeyDisabledMessage } from '../new-api-client'
 import { relayQuotaFailureMessages } from '../relay-quota-failure'
 import type { UiAccountLease, UiResult } from '../ui-bridge/core/common'
@@ -292,7 +292,7 @@ export function createNativeChatCatalog(deps: NativeChatCatalogDeps): NativeChat
       // installing it would be of any use.
       if (error instanceof NativeChatAdapterError && isChatErrorCode(error.code)) {
         const { code, message } = error
-        const known = (code === 'NETWORK_ERROR' && message === networkFailureMessages.offline)
+        const known = (code === 'NETWORK_ERROR' && (message === networkFailureMessages.offline || message === networkAuthenticationMessage))
           || (code === 'MODEL_UNAVAILABLE' && message === chatGroupUnavailableMessage)
           || (code === 'TOOL_NOT_CONFIGURED' && (message === chatKeyDisabledMessage || message === relayQuotaFailureMessages.keyInvalid))
         throw new CatalogFault(code, known ? message : undefined)

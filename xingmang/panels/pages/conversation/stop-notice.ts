@@ -2,7 +2,7 @@ import type { ChatBlockedDecision, ChatErrorCode, ChatTurnStopReason } from '../
 import type { UiDomainError } from '../../../core/common'
 import type { IconName } from '../../ui/Icon'
 
-export type NoticeActionId = 'retry' | 'fork' | 'continue' | 'recharge' | 'install' | 'configure' | 'enable-key' | 'sign-in' | 'compact' | 'new-conversation' | 'choose-folder' | 'change-model' | 'reload-models'
+export type NoticeActionId = 'retry' | 'fork' | 'continue' | 'recharge' | 'install' | 'configure' | 'enable-key' | 'sign-in' | 'compact' | 'new-conversation' | 'choose-folder' | 'change-model' | 'reload-models' | 'network-settings'
 export type NoticeTone = 'danger' | 'warning' | 'success' | 'busy'
 
 export interface StopNotice {
@@ -39,6 +39,7 @@ export interface StopCause extends SendFailure {
   canChangeModel?: boolean
   /** 必须真能执行压缩才给入口。 */
   canCompact?: boolean
+  canOpenNetworkSettings?: boolean
   hasProgress: boolean
   requestSent?: boolean
   providerName: string
@@ -56,6 +57,7 @@ const codesByReason: Readonly<Partial<Record<ChatTurnStopReason, StopCode>>> = {
 }
 
 const actionLabels: Readonly<Record<NoticeActionId, string>> = {
+  'network-settings': '网络设置',
   'reload-models': '重新读取模型',
   'enable-key': '去启用',
   fork: '新开一条接着聊',
@@ -145,6 +147,15 @@ function describeCause(cause: StopCause): StopNotice {
         ? { tone: 'danger', icon: 'circle-alert', title: '回答已中断', detail: `${providerName} 服务暂时无响应，已完成的步骤已保留`, actions: actions(resume) }
         : { tone: 'danger', icon: 'circle-alert', title: '回答失败', detail: `${providerName} 服务暂时无响应`, actions: actions(resume) }
     case 'NETWORK_ERROR':
+      // 和其他本机提示一样只认完整句子，代理返回的网页、地址等不能显示在卡片上。
+      if (cause.customerMessage === '当前网络需要先登录认证，或请求被网络拦截。请先在浏览器中完成上网认证，或检查「网络设置」。') {
+        const progress = hasProgress ? '已生成的内容已保留。' : cause.unsent ? '消息未发送。' : ''
+        return {
+          tone: 'warning', icon: 'wifi-off', title: '当前网络需要先登录认证，或请求被网络拦截',
+          detail: progress + '请先在浏览器中完成上网认证，或检查「网络设置」',
+          actions: cause.canOpenNetworkSettings ? actions('network-settings', resume) : actions(resume),
+        }
+      }
       return { tone: 'danger', icon: 'wifi-off', title: '网络连接已断开', detail: hasProgress ? '已生成的内容已保留' : cause.unsent ? '网络断了，没有发出去。连上网后再试。' : undefined, actions: actions(resume) }
     case 'APP_RESTARTED':
       return { tone: 'warning', icon: 'circle-pause', title: '回答已中断', detail: '星芒 AI 已退出，未完成的部分需要手动继续', actions: actions(resume) }

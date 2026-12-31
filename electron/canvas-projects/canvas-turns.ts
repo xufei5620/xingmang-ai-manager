@@ -2,6 +2,7 @@ import { isUtf8 } from 'node:buffer'
 import { createHash } from 'node:crypto'
 import { hasExactKeys, isArrayOf, isBoundedText, isIntegerBetween, isOneOf, isUnique } from '../cloud-config/shape'
 import type { GenerationRequest } from '../generation-records'
+import { networkAuthenticationMessage } from '../network-failure'
 import { isRecoveryUuid } from '../recovery-inbox-v1'
 import type { CanvasKitItemId, CanvasOutput, CanvasTurn, CanvasTurnPlace, CanvasTurnVideo } from '../ui-bridge/core/canvas-contract'
 import { isCanvasTimestamp } from './canvas-document'
@@ -219,9 +220,14 @@ export function describeOutput(
   stored: StoredOutput, live: LiveState | undefined, request: GenerationRequest | undefined, uncertain: boolean, place: CanvasTurnPlace,
 ): CanvasOutput {
   const video = place === 'video'
-  const unconfirmed = video ? outputMessages.unconfirmedVideo : outputMessages.unconfirmed
   const base = { outputId: stored.outputId, ...(stored.kitItem ? { kitItem: stored.kitItem } : {}) }
   if (live) return { ...base, ...live }
+  const intercepted = stored.message === networkAuthenticationMessage
+  const warning = video ? outputMessages.unconfirmedVideo : outputMessages.unconfirmed
+  // 画布只在明确标为扣费未知时显示具体原因；查到账单后仍以核实的金额为准。
+  const unconfirmed: CanvasOutput = intercepted
+    ? { ...base, status: 'unconfirmed', charge: 'unknown', customerMessage: networkAuthenticationMessage + warning }
+    : { ...base, status: 'unconfirmed', customerMessage: warning }
   // 旧副本补回的是轮次，不是扣费结论。失败原因、已经处理完，甚至账本没报损坏，都不能证明这张图没有发出。
   if (place === 'board' && !request && stored.ending !== 'stopped' && stored.ending !== 'not-sent') {
     return { ...base, status: 'unconfirmed', customerMessage: outputMessages.recordMissing }
@@ -233,7 +239,7 @@ export function describeOutput(
       return { ...base, status: stored.ending, charge: 'unknown', customerMessage: stored.message ?? outputMessages.recordMissing }
     }
     // 记录里本来该有、却没读出来：不敢说没扣费。
-    if (uncertain && !stored.settled) return { ...base, status: 'unconfirmed', customerMessage: unconfirmed }
+    if ((uncertain || (intercepted && !stored.ending)) && !stored.settled) return unconfirmed
     // 早就有过结果、现在记录不见了（文件夹被清过）：同样不敢说没扣费。
     if (stored.settled && !stored.ending) return { ...base, status: 'failed', charge: 'unknown', customerMessage: outputMessages.recordMissing }
     return {
@@ -245,7 +251,7 @@ export function describeOutput(
   // Only a lost synchronous picture checked by its gateway id gets these
   // messages. An explicit refusal keeps its original reason and retry policy.
   if (!video && request.siteId === 'solov' && request.gatewayRequestId && request.settlement
-    && !stored.message && !request.taskId && !request.recovery && !request.assets.length) {
+    && (!stored.message || intercepted) && !request.taskId && !request.recovery && !request.assets.length) {
     if (isProvenFree(request)) {
       const charge = request.phase === 'failed_refunded_zero' ? 'refunded' : 'not-charged'
       return { ...base, status: 'failed', charge, chargeChecked: true, customerMessage: '没找到图。' }
@@ -273,7 +279,7 @@ export function describeOutput(
       return { ...base, status: 'failed', charge: 'not-charged', customerMessage: stored.message ?? outputMessages.neverSent }
     case 'save_failed_after_charge': return { ...base, status: 'unsaved', customerMessage: video ? outputMessages.unsavedVideo : isInHand(request) ? outputMessages.unsavedYet : outputMessages.unsaved }
     case 'unconfirmed':
-    case 'pending_reconcile': return { ...base, status: 'unconfirmed', customerMessage: unconfirmed }
+    case 'pending_reconcile': return unconfirmed
     case 'failed_unverified':
     case 'failed_confirmed_zero':
     case 'failed_refunded_zero': {

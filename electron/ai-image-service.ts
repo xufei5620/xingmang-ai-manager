@@ -14,13 +14,13 @@ import {
 import { AI_IMAGE_KEPT_IN_MEMORY_ERROR_CODE, AI_IMAGE_KEPT_UNSAVED_ERROR_CODE, describeAiAssetDownloadFailure, inspectAiImage, type AiAssetDownloadFailureDetail, type AiRemoteDownloadOptions } from './ai-asset-store'
 import { imageEditMaskUnsupportedMessage } from './ai-image-model-catalog'
 import { aiImageDownloadMessages } from './ai-image-download-messages'
-import { readBoundedResponseBytes } from './bounded-response'
+import { discardResponseBody, readBoundedResponseBytes } from './bounded-response'
 import type { ChatCredentialCoordinator } from './chat-credential-coordinator'
 import type { AiChatStreamEvent } from './ipc-contract'
 import type { AiOperationProgressObserver, AiOperationProgressStage } from './ai-operation-progress'
 import { readRelayRequestId, reportRelayAnswer, reportRelayDispatch } from './relay-request-id'
 import { observeAiOperation, type AiOperationStartedObserver } from './ai-operation-lifecycle'
-import { networkFailureMessages } from './network-failure'
+import { isNetworkAuthenticationFailure, isNetworkAuthenticationResponse, networkAuthenticationMessage, networkFailureMessages, proxyAuthRequiredStatus } from './network-failure'
 import { isMediaModerationRefusal } from './ai-media-moderation'
 import { AiRequestQuotaError, resolveAiRequestQuota } from './ai-request-quota'
 import { unsentRequestFailure } from './relay-line-fetch'
@@ -299,8 +299,8 @@ function isKeptPaidImage(error: unknown): boolean {
   return code === AI_IMAGE_KEPT_UNSAVED_ERROR_CODE || code === AI_IMAGE_KEPT_IN_MEMORY_ERROR_CODE
 }
 
-function ambiguousImageSubmission(): Error {
-  return new Error('生图提交结果不明确，服务端可能仍在生成图片，请勿立即重复提交')
+function ambiguousImageSubmission(intercepted = false): Error {
+  return new Error((intercepted ? networkAuthenticationMessage : '') + '生图提交结果不明确，服务端可能仍在生成图片，请勿立即重复提交')
 }
 
 function isAssetDownloadError(error: unknown): boolean {
@@ -469,28 +469,36 @@ export function createAiImageService(options: {
               reportRelayDispatch(progress, false)
               throw new Error(networkFailureMessages[unsent])
             }
-            throw ambiguousImageSubmission()
+            throw ambiguousImageSubmission(isNetworkAuthenticationFailure(error))
           }
           throw error
         }
+        // 407 是代理在转交前拦下的。正文可能直接断流，不能等读完才撤回派发。
+        if (response.status === proxyAuthRequiredStatus) {
+          discardResponseBody(response.body)
+          operation.dispatched = false
+          reportRelayDispatch(progress, false)
+          throw new Error(networkAuthenticationMessage)
+        }
         // 画布跑完按这个号到用量记录里对实扣（画布完善第 2b 条第 3 步）。
         reportRelayAnswer(progress, response.headers)
+        if (isNetworkAuthenticationResponse(response.status)) {
+          discardResponseBody(response.body)
+          throw ambiguousImageSubmission(true)
+        }
         await reportStage('processing')
         await reportStage('downloading')
-        let bytes: Buffer
-        try {
-          bytes = await readBoundedResponseBytes(response, MAXIMUM_RESPONSE_BYTES, '生图', {
-            oversizeMessage: '生图响应超过安全上限',
-          })
-        } catch {
-          if (signal.aborted) throw signal.reason
-          if (!response.ok && response.status < 500) throw imageRequestFailure(response.status)
-          throw ambiguousImageSubmission()
-        }
+        let body: string | undefined
         let payload: unknown
         try {
-          payload = JSON.parse(bytes.toString('utf8')) as unknown
+          const bytes = await readBoundedResponseBytes(response, MAXIMUM_RESPONSE_BYTES, '生图', {
+            oversizeMessage: '生图响应超过安全上限',
+          })
+          body = bytes.toString('utf8')
+          payload = JSON.parse(body) as unknown
         } catch {
+          if (signal.aborted) throw signal.reason
+          if (isNetworkAuthenticationResponse(response.status, response.headers.get('content-type'), body)) throw ambiguousImageSubmission(true)
           if (!response.ok && response.status < 500) throw imageRequestFailure(response.status)
           throw ambiguousImageSubmission()
         }

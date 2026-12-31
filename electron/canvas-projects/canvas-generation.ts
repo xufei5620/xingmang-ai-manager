@@ -6,6 +6,7 @@ import {
 } from '../generation-desk'
 import type { GenerationRequest } from '../generation-records'
 import type { GenerationContent } from '../generation-results'
+import { networkAuthenticationMessage } from '../network-failure'
 import type { RecoveryRoot } from '../recovery-media-root'
 import { matchRelayQuotaFailureMessage } from '../relay-quota-failure'
 import type { CanvasAssetPage, CanvasBoardDocument, CanvasOutput, CanvasTurn, CanvasTurnPlace } from '../ui-bridge/core/canvas-contract'
@@ -389,7 +390,7 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
    * 换了人就不交，图和扣费记录都在他自己的文件夹里，下次登录看得到。
    */
   async function conclude(
-    started: CanvasAccount, turn: StoredTurn, entry: Live, ended: { readonly ending: OutputEnding; readonly message: string } | null, keep: boolean,
+    started: CanvasAccount, turn: StoredTurn, entry: Live, ended: { readonly ending: OutputEnding | null; readonly message: string } | null, keep: boolean,
   ): Promise<void> {
     const { outputId } = entry
     const account = started.isCurrent() ? started : options.renew?.(started)
@@ -794,7 +795,7 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
 
   async function run(account: CanvasAccount, turn: StoredTurn, output: NewOutput, startNew: boolean): Promise<void> {
     const entry = live.get(output.outputId)!
-    let ended: { readonly ending: OutputEnding; readonly message: string } | null = null
+    let ended: { readonly ending: OutputEnding | null; readonly message: string } | null = null
     const started = await takeTurn(entry)
     if (!started) ended = { ending: 'stopped', message: outputMessages.stopped }
     else if (!account.isCurrent()) {
@@ -831,7 +832,11 @@ export function createCanvasGeneration(options: CanvasGenerationOptions) {
           // 请求还没交出去，准备阶段的文字不能当成这次生成的钱包拒单。
           const reason = matchRelayQuotaFailureMessage(message) === 'balance' ? outputMessages.neverSent : customerReason(message, outputMessages.neverSent)
           ended = { ending: 'not-sent', message: reason }
-        } else if (account.isCurrent()) options.log?.('canvas.generate.unconfirmed', error)
+        } else {
+          // 只补主进程写的认证提示，保留待核对状态，不保存代理返回的网页或地址。
+          if (message.startsWith(networkAuthenticationMessage)) ended = { ending: null, message: networkAuthenticationMessage }
+          if (account.isCurrent()) options.log?.('canvas.generate.unconfirmed', error)
+        }
         // 图刚回来就退出登录、换了账号：图在 generation-desk 手上，这里记住它是哪一轮的，换回来好存。
         if (!turn.video && account.desk.isHeld({ projectId: turn.deskProjectId, requestId: output.outputId })) {
           heldPictures.set(output.outputId, { owner: account.folder.owner, turn, request: null })

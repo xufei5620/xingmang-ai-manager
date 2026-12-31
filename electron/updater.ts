@@ -4,13 +4,14 @@ import { isChineseSentence } from './chinese-sentence'
 import type { LinuxUpdatePackage } from './linux-update-handoff'
 import type { MacUpdateChannel } from './macos-update-channel'
 import { resolveMacosUpdateBlock } from './macos-update-compatibility'
-import { classifyNetworkFailure, isProxyConnectionFailure, isServiceUnavailableResponse, updateNetworkFailureMessages } from './network-failure'
+import { classifyNetworkFailure, isNetworkAuthenticationResponse, isProxyAuthFailure, isProxyConnectionFailure, isServiceUnavailableResponse, networkAuthenticationMessage, updateNetworkFailureMessages } from './network-failure'
 import { redactSecretQueryParameters, redactSecretShapes } from './redaction-patterns'
 import type { RemoteFeatureId } from './remote-features'
 import { isOlderReleaseGuard, resolveFeaturesOffFor, resolveKnownIssuesFor, resolveMinimumVersionFor, resolveReleaseGuardFor, resolveReleasePlatforms, type KnownIssue, type ReleaseGuard, type ServiceMaintenance, type ServiceRollout, type ServiceStatus, type ServiceSwitches } from './service-status'
 import { uiPageNames } from './ui-page-names'
 import { supportsMacDeveloperIdVersion } from './update-feed-route'
 import type { UpdateSignatureVerdict } from './update-package-signature'
+import type { UpdateCheckObservation } from './update-request-guard'
 import type { WindowsUpdateHandoffOutcome, WindowsUpdateHandoffPackage } from './windows-update-handoff'
 import { compareVersionsBy, isUpdateBelowRequiredVersion, parseUpdateVersion } from './versions'
 
@@ -510,6 +511,8 @@ export interface UpdaterRuntime {
    * `abortDownloadRequests` is for.
    */
   createDownloadCancellation?: () => UpdateDownloadCancellation
+  /** 清单响应可能被依赖解析成无版本号的 YAML 字符串。只把观察结果用于这次检查失败时的提示。 */
+  observeCheck?: () => UpdateCheckObservation
   /**
    * When an electron-updater request last received response headers or bytes,
    * from the host's request guard (update-request-guard.ts). The watchdog counts
@@ -1104,7 +1107,7 @@ export function isMacUpdateSignatureRejection(source: string): boolean {
     || source.includes('代码未能满足指定的代码要求')
 }
 
-function safeError(error: unknown, platform: NodeJS.Platform): { code: string; message: string; detail?: string } {
+function safeError(error: unknown, platform: NodeJS.Platform, check?: { authentication?: boolean }): { code: string; message: string; detail?: string } {
   const candidate = error as {
     code?: unknown
     message?: unknown
@@ -1112,14 +1115,28 @@ function safeError(error: unknown, platform: NodeJS.Platform): { code: string; m
     description?: unknown
   }
   const code = typeof candidate?.code === 'string' ? candidate.code.slice(0, 80) : 'UPDATE_ERROR'
+  const channelFile = platform === 'darwin' ? 'latest-mac.yml' : 'latest.yml'
+  const source = typeof candidate?.message === 'string' ? candidate.message : String(error)
+  const description = typeof candidate?.description === 'string' ? candidate.description : source
+  const webpageDetail = `更新服务器返回了网页而不是 ${channelFile}`
+  const html = /<!doctype\s+html|<html\b|text\/html|application\/xhtml\+xml|unexpected\s+token\s+["']?</i.test(source)
   // 网络先判：`net::ERR_INTERNET_DISCONNECTED` 这类原文对用户毫无意义，而它恰恰是
   // 更新失败里最常见的一类。原始 code 仍然原样留在 error.code 里，runtime.jsonl
   // 因此不丢线索，界面上只留中文。
   const networkFailure = classifyNetworkFailure(error)
+  // 只解释已经失败的检查。正常更新跳转由 electron-updater 处理，换线和补试仍只看原始错误。
+  if (check && code !== 'ERR_UPDATER_CHANNEL_FILE_NOT_FOUND') {
+    const status = httpStatusOf(error) ?? Number(/^(?:HTTP(?:\s*error)?:?\s+)?(\d{3})\b/i.exec(source)?.[1] ?? 200)
+    // HttpError 把网页放在 description 的 Data 段，响应头则拼进 message。清单解析失败时只剩一段错误文本。
+    const body = description.slice(0, 4000).replace(/^[\s\S]*?\n\s*Data:\s*/i, '')
+    if (isNetworkAuthenticationResponse(status, html || check.authentication ? 'text/html' : null, body)) {
+      return { code, message: networkAuthenticationMessage, ...(html ? { detail: webpageDetail } : {}) }
+    }
+    if (status < 400 && (networkFailure === 'intercepted' || isProxyAuthFailure(error) || /^Too many redirects \(> \d+\)$/i.test(source))) {
+      return { code, message: networkAuthenticationMessage }
+    }
+  }
   if (networkFailure) return { code, message: updateNetworkFailureMessages[networkFailure] }
-  const channelFile = platform === 'darwin' ? 'latest-mac.yml' : 'latest.yml'
-  const source = typeof candidate?.message === 'string' ? candidate.message : String(error)
-  const description = typeof candidate?.description === 'string' ? candidate.description : source
   const isNotFound = candidate?.statusCode === 404 || /\b404\b/.test(source)
   const redacted = redactSecretShapes(redactSecretQueryParameters(
     source.replace(/(https?:\/\/)[^\s/@]+:[^\s/@]+@/gi, '$1[REDACTED]@'),
@@ -1138,13 +1155,13 @@ function safeError(error: unknown, platform: NodeJS.Platform): { code: string; m
   // 这两种是发布那头的事，客户什么也改不了；清单文件名只进 detail 给客服看。
   const message = missingChannelManifest
     ? '更新服务器上该版本的更新文件尚未就绪，并非本机问题。请稍后重试；如急需使用，请联系客服。'
-    : /<!doctype\s+html|<html|text\/html|unexpected\s+token\s+["']?</i.test(source)
+    : html
       ? '更新服务器当前返回的内容异常，并非本机问题。请稍后重试；如仍无法解决，请联系客服。'
       : null
   if (message) {
     const detail = missingChannelManifest
       ? `更新服务器缺少更新清单 ${channelFile}`
-      : `更新服务器返回了网页而不是 ${channelFile}`
+      : webpageDetail
     return { code, message, detail }
   }
   const translated = describeUnrecognizedUpdateFailure(redacted, platform, code)
@@ -1357,6 +1374,7 @@ export function createUpdaterService(
   let downloadWatch: { observe(percent: number): void; stop(): void } | null = null
   // 正在等的那一次检查和盯着它的看门狗（见 checkWatched）；没在检查时为 null。
   let checkWatch: { pending: Promise<unknown>; outcome: Promise<unknown>; stop(): void } | null = null
+  let checkResponse: UpdateCheckObservation | undefined
   // check() 每真正开始一次加一。挂住的检查被掐断时只让最新那一次报（见 reportCheckFailure）。
   let latestCheck = 0
   // 正在拿手里下好的那一版跟更新目录对一对（见 refreshDownloaded）。
@@ -2189,6 +2207,7 @@ export function createUpdaterService(
   const eventHandlers: UpdateEventHandlers = {
     // 拿手里那一版对比的那一趟，「正在检查」「没有新版本」都不进快照：手里那份照样摆着等装。
     'checking-for-update': () => {
+      checkResponse = runtime.observeCheck?.()
       if (probingDownloaded() || feedRecheck || ignoreBackgroundOffer()) return
       emit({ phase: 'checking', progress: null, error: null })
     },
@@ -2343,13 +2362,14 @@ export function createUpdaterService(
       // 看门狗放弃的那次晚到的出错（比如它自己下完了、签名却对不上）也是下载那一步的，
       // 哪怕界面已经报了失败。正在检查时来的出错算检查的：检查失败时 electron-updater 先发
       // error 再让检查失败，check() 随后照样标成检查失败，中间不能闪一下「下载更新失败」。
+      const failedStep = snapshot.phase !== 'checking'
+        && (abandonedDownloads.size > 0 || snapshot.phase === 'downloading' || snapshot.phase === 'downloaded')
+        ? 'download'
+        : 'check'
       emit({
         phase: 'error',
-        error: safeError(error, platform),
-        failedStep: snapshot.phase !== 'checking'
-          && (abandonedDownloads.size > 0 || snapshot.phase === 'downloading' || snapshot.phase === 'downloaded')
-          ? 'download'
-          : 'check',
+        error: safeError(error, platform, failedStep === 'check' ? checkResponse ?? {} : undefined),
+        failedStep,
         progress: null,
       })
     },
@@ -2401,10 +2421,13 @@ export function createUpdaterService(
     // 换地址（fallBack、fallBackDownload）以后再查也走这里。electron-updater 设 channel 会顺手把它打开
     // （AppUpdater 的 channel setter），不能让换地址这一步带出一次降级。
     client.allowDowngrade = isWithdrawn(runtime.currentVersion)
+    // 检查可能在发出 checking-for-update 前失败。复用同一个请求时仍要保留已收到的信号。
+    if (!checkWatch) checkResponse = undefined
     const pending = client.checkForUpdates()
     // electron-updater 同时只查一次：上一次没收场时再调，交回来的就是那一次（开机检查超时以后
     // 点「重试」就是这样）。后来的检查等同一个结果，不另起一个看门狗。
     if (checkWatch?.pending === pending) return checkWatch.outcome
+    const response = checkResponse
     const settled = pending.then(
       (value) => ({ failed: false as const, value }),
       (error: unknown) => ({ failed: true as const, error }),
@@ -2456,9 +2479,16 @@ export function createUpdaterService(
         clearInterval(timer)
       }
     })()
-    const watch = { pending, outcome, stop: () => clearInterval(timer) }
+    const watch = {
+      pending, outcome,
+      stop() {
+        clearInterval(timer)
+        response?.stop()
+      },
+    }
     checkWatch = watch
     const forget = () => {
+      response?.stop()
       if (checkWatch === watch) checkWatch = null
     }
     outcome.then(forget, forget)
@@ -2513,7 +2543,7 @@ export function createUpdaterService(
     lastOfferedInfo = null
     const failure = stalledCheck
       ? { code: 'UPDATE_CHECK_STALLED', message: updateNetworkFailureMessages.timeout }
-      : safeError(error, platform)
+      : safeError(error, platform, checkResponse ?? {})
     emit({
       phase: 'error',
       error: manual ? failure : { ...failure, automatic: true },

@@ -304,6 +304,7 @@ export function createUpdateFeed(options: UpdateFeedOptions) {
       // 下载停住时看门狗靠它取消。得是 electron-updater 自己导出的这个类：它认「已取消」
       // 靠 instanceof，别处来的令牌取消后会被当成下载出错。
       createDownloadCancellation: () => new CancellationToken(),
+      observeCheck: updateRequests?.observeCheck,
       downloadReceivedAt: () => updateRequests?.lastReceivedAt() ?? null,
       abortDownloadRequests: (reason) => {
         const aborted = updateRequests?.abortAll(reason) ?? 0

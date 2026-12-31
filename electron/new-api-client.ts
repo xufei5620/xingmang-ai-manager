@@ -7,7 +7,7 @@ import { sanitizeUpstreamDetail } from './command-runner'
 import { accountKeyEnableExpiredMessage, accountKeyEnableUsedUpMessage, managedKeyQuotaExhaustedMessage, managedKeyStoppedMessage } from './account-key-quota'
 import { accountKeyNameMaxBytes, accountKeyNameTooLongMessage, buildAccountKeyName, utf8Length } from './catalog'
 import { resolveChineseServerMessage } from './new-api-messages'
-import { classifyNetworkFailure, isProxyAuthFailure, isServiceUnavailableResponse, networkFailureCode, networkFailureMessages, proxyAuthRequiredMessage, proxyAuthRequiredStatus, type NetworkFailureReason } from './network-failure'
+import { classifyNetworkFailure, isNetworkAuthenticationFailure, isNetworkAuthenticationResponse, isProxyAuthFailure, isServiceUnavailableResponse, networkAuthenticationMessage, networkFailureCode, networkFailureMessages, proxyAuthRequiredMessage, proxyAuthRequiredStatus, type NetworkFailureReason } from './network-failure'
 import type { KeyQuotaChangeInput, KeyQuotaChangeResult, RelayBackendCapabilities, RelayBackendClient, RelayNotice, RelayNoticeBulletin, RelayNoticeBulletinType, RelayNoticeReadMode } from './relay-backend'
 import { KeyQuotaReadError } from './relay-backend'
 import { relaySites } from './relay-sites'
@@ -1379,6 +1379,7 @@ async function performRequestOnce(
 ): Promise<NewApiRawResponse> {
   init.beforeOrder?.()
   const url = new URL(pathName, ctx.origin)
+  const login = pathName === loginPath || pathName === loginTwoFactorPath
   const controller = new AbortController()
   const timeout = setTimeout(() => controller.abort(), ctx.timeoutMs)
   timeout.unref?.()
@@ -1430,8 +1431,19 @@ async function performRequestOnce(
         payload = null
       }
     }
+    // 登录的 401 只有在确实是账号服务的回答时才能当成密码错误。已知的服务防护页仍按服务不可用处理。
+    if (login && response.status !== proxyAuthRequiredStatus
+      && !isRecord(payload) && isNetworkAuthenticationResponse(response.status, response.headers.get('content-type'), bodyText)) {
+      if (isServiceUnavailableResponse({ status: response.status, headers: response.headers, json: false, bodyText })) {
+        throw new NewApiNetworkError('serviceUnavailable', `HTTP ${response.status}`)
+      }
+      throw new NewApiNetworkError('intercepted')
+    }
     return { status: response.status, ok: response.ok, payload, headers: response.headers, diagnostics }
-  } catch (error) {
+  } catch (cause) {
+    // 流也能直接抛字符串，诊断表只能挂在对象上。把原值留在 cause，照旧按它判断能否重发。
+    const error = login && diagnostics?.status === proxyAuthRequiredStatus && (typeof cause !== 'object' || cause === null)
+      ? new Error('登录响应读取失败', { cause }) : cause
     noteRequestDiagnostics(error, diagnostics)
     if (error instanceof NewApiNetworkError) throw error
     if (error instanceof Error && error.name === 'AbortError') {
@@ -1454,6 +1466,23 @@ async function performRequestOnce(
 function proxyAuthSummary(reason: NetworkFailureReason, error: unknown, diagnostics: RequestDiagnostics | null): string | undefined {
   if (reason !== 'proxy') return undefined
   return diagnostics?.status === proxyAuthRequiredStatus || isProxyAuthFailure(error) ? proxyAuthRequiredMessage : undefined
+}
+
+// 只在原有直连、重发判断结束后统一登录提示。尤其是能正常读完的 407，不能让它多发一次密码。
+async function performLoginRequest(ctx: RequestContext, pathName: string, body: unknown, label: string): Promise<NewApiRawResponse> {
+  let raw: NewApiRawResponse
+  try {
+    raw = await performRequest(ctx, pathName, { method: 'POST', body }, label)
+  } catch (cause) {
+    const proxy = requestDiagnosticsOf(cause)?.status === proxyAuthRequiredStatus || isProxyAuthFailure(cause)
+    if (!proxy && !isNetworkAuthenticationFailure(cause)) throw cause
+    throw carryRequestDiagnostics(cause, new NewApiNetworkError(proxy ? 'proxy' : 'intercepted', undefined,
+      networkAuthenticationMessage, cause instanceof NewApiNetworkError ? cause.failureCode : null))
+  }
+  if (raw.status !== proxyAuthRequiredStatus) return raw
+  const error = new NewApiNetworkError('proxy', undefined, networkAuthenticationMessage)
+  noteRequestDiagnostics(error, raw.diagnostics)
+  throw error
 }
 
 /**
@@ -3798,7 +3827,7 @@ export function createNewApiClient(options: NewApiClientOptions = {}): NewApiCli
     if (input.turnstileToken) body.turnstile = input.turnstileToken
     const secrets = [password, ...(input.turnstileToken ? [input.turnstileToken] : [])]
     let raw: NewApiRawResponse
-    try { raw = await performRequest(ctx, loginPath, { method: 'POST', body }, '账号登录') }
+    try { raw = await performLoginRequest(ctx, loginPath, body, '账号登录') }
     catch (error) { assertAuthAttempt(attempt, owner); throw error }
     if (!isCurrentAuthAttempt(attempt, owner)) {
       endAbandonedLogin(raw, () => parseLoginResponseData(unwrapLoginEnvelope(raw, secrets)))
@@ -3824,7 +3853,7 @@ export function createNewApiClient(options: NewApiClientOptions = {}): NewApiCli
     const owner = ownerGeneration
     const body = { code, flow_token: input.flowToken }
     let raw: NewApiRawResponse
-    try { raw = await performRequest(ctx, loginTwoFactorPath, { method: 'POST', body }, '两步验证登录') }
+    try { raw = await performLoginRequest(ctx, loginTwoFactorPath, body, '两步验证登录') }
     catch (error) { assertAuthAttempt(attempt, owner); throw error }
     if (!isCurrentAuthAttempt(attempt, owner)) {
       endAbandonedLogin(raw, () => parseLoginResponseData(unwrapTwoFactorLoginEnvelope(raw, [code, input.flowToken])))

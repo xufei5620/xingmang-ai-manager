@@ -24,7 +24,7 @@ function page(...charges: number[]): NewApiAccountUsagePage {
   })
 }
 
-async function missingPicture(options: { board?: boolean; noId?: boolean; historical?: boolean; link?: boolean } = {}) {
+async function missingPicture(options: { board?: boolean; noId?: boolean; historical?: boolean; link?: boolean; intercepted?: boolean } = {}) {
   const getUsage = vi.fn(async (_query?: NewApiAccountUsageQuery) => page(25))
   const getBalance = vi.fn(async () => ({
     quota: 30, usedQuota: 20, quotaPerUnit: 500_000, usdExchangeRate: 7, displayAmount: 0, quotaDisplayType: 'USD',
@@ -35,7 +35,7 @@ async function missingPicture(options: { board?: boolean; noId?: boolean; histor
   const { service, host, desk, events } = f.open()
   const projectId = options.board ? dataOf(await service.createProject({})).projectId : undefined
   // The gateway answered but the connection broke before we could read the picture.
-  const body = options.link ? JSON.stringify({ data: [{ url: 'https://files.example.test/picture' }] }) : '{'
+  const body = options.link ? JSON.stringify({ data: [{ url: 'https://files.example.test/picture' }] }) : options.intercepted ? '<html>private</html>' : '{'
   if (options.link) f.download.mockRejectedValueOnce(new Error('offline'))
   f.relay.mockResolvedValueOnce(new Response(body, { headers: options.noId ? {} : { 'x-oneapi-request-id': requestId } }))
   const { turnId, outputs: [{ outputId }] } = dataOf(await service.generateImages(draw({ projectId })))
@@ -120,6 +120,15 @@ describe('checking a lost picture against the account', () => {
     expect(dataOf(await f.open().service.listTurns({ place, projectId }))[0].outputs[0]).toMatchObject(expected)
     expect(await service.generateImages(draw({ projectId, retryOutputId: outputId }))).toMatchObject({ ok: false, error: { code: 'PREVIOUS_UNRESOLVED' } })
     expect(getUsage).toHaveBeenCalledOnce()
+    expect(f.relay).toHaveBeenCalledOnce()
+  })
+
+  it('replaces network authentication guidance with a manually confirmed charge', async () => {
+    const { f, check, events } = await missingPicture({ intercepted: true })
+    expect(lastTurn(events).outputs[0].customerMessage).toContain('网络设置')
+    const expected = { status: 'failed', charge: 'charged', chargeChecked: true, customerMessage: expect.stringContaining('图找不回来') }
+    expect(await check()).toMatchObject(expected)
+    expect(dataOf(await f.open().service.listTurns({ place: 'image' }))[0].outputs[0]).toMatchObject(expected)
     expect(f.relay).toHaveBeenCalledOnce()
   })
 

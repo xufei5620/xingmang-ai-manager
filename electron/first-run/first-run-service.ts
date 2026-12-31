@@ -175,7 +175,7 @@ function buildInstallFailureCard(
   const detail = networkTimeout ? '网络连接超时，请检查网络后重试。' : failure.message ?? installFailureMessages[failure.kind]
   if (failure.kind === 'unknown') return { ...card, detail }
   const reason = failure.retryable === false ? 'administrator-required' : failure.kind
-  return { ...card, reason, detail, ...(networkTimeout ? { networkTimeout: true } : {}), ...(diskSpace ? { diskSpace } : {}) }
+  return { ...card, reason, detail, ...(failure.downloadIssue ? { downloadIssue: failure.downloadIssue } : {}), ...(networkTimeout ? { networkTimeout: true } : {}), ...(diskSpace ? { diskSpace } : {}) }
 }
 
 /** 首页的提示会把几种原因合成一句。只用安装器的判定和实际进度，不能从提示语反推编号。 */
@@ -363,7 +363,7 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
     extra: {
       failureKind?: FirstRunInstallFailureKind; problemCode?: string; networkTimeout?: true; retryable?: boolean; actionHint?: UiActionHint
       step?: FirstRunInstallState['step']; progressPercent?: number | null; diskSpace?: FirstRunDiskSpace; interrupted?: boolean
-      retryPage?: FirstRunInstallState['retryPage']
+      retryPage?: FirstRunInstallState['retryPage']; downloadIssue?: FirstRunInstallState['downloadIssue']
     } = {},
   ): FirstRunInstallState {
     const waitingElevation = phase === 'waiting-elevation'
@@ -371,6 +371,7 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
       providerId,
       phase,
       failureKind: extra.failureKind ?? null,
+      ...(extra.downloadIssue ? { downloadIssue: extra.downloadIssue } : {}),
       ...(extra.networkTimeout ? { networkTimeout: true } : {}),
       ...(extra.problemCode ? { problemCode: extra.problemCode } : {}),
       requiresElevationConfirmation: waitingElevation,
@@ -392,13 +393,13 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
     return buildInstallState(providerId, phase, phase === 'queued' ? '前一项安装完成后自动开始。' : '正在安装。', { step, progressPercent: percent })
   }
 
-  function sharedFailureState(providerId: string, { reason, detail, diskSpace, networkTimeout, actionHint, fromHome }: ToolInstallFailure): FirstRunInstallState {
+  function sharedFailureState(providerId: string, { reason, detail, diskSpace, networkTimeout, downloadIssue, actionHint, fromHome }: ToolInstallFailure): FirstRunInstallState {
     const retryPage = fromHome ? undefined : 'agents'
     if (reason === 'needs-restart') return buildInstallState(providerId, 'needs-restart', restartMessage, { retryPage })
     const administrator = reason === 'administrator-required'
     return buildInstallState(providerId, 'failed', detail, {
       failureKind: administrator ? 'elevation-declined' : reason ?? 'unknown', retryable: !administrator, retryPage,
-      diskSpace, networkTimeout, actionHint,
+      diskSpace, networkTimeout, downloadIssue, actionHint,
     })
   }
 
@@ -599,7 +600,7 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
       setInstall(target, buildInstallState(providerId, 'needs-restart', restartMessage))
     } else {
       setInstall(target, buildInstallState(providerId, 'failed', card.detail, {
-        failureKind: failure.kind, retryable: failure.retryable ?? true, actionHint: card.actionHint, ...details,
+        failureKind: failure.kind, retryable: failure.retryable ?? true, actionHint: card.actionHint, downloadIssue: card.downloadIssue, ...details,
       }))
     }
     pausePending(target)
@@ -878,7 +879,7 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
         ? resolveInstallProblemCode(providerId, detail)
         : undefined
       // 本机权限和运行环境检查超时也用 time 编号，只有网络故障需要提示检查网络。
-      const networkTimeout = !failure.restart && failure.kind === 'network' && detail?.reason === 'timeout'
+      const networkTimeout = !failure.restart && failure.kind === 'network' && !failure.downloadIssue && detail?.reason === 'timeout'
       // 改选工具后，原安装器的结果仍要交给另一页，不能覆盖现在选的工具。
       const card = buildInstallFailureCard(failure, error, diskSpace, networkTimeout)
       if (shared) shared.finish(false, card)

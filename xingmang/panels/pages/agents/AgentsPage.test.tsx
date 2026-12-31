@@ -40,6 +40,16 @@ function card(html: string, name: string): string {
 }
 
 describe('AgentsPage', () => {
+  it.each(['proxy-auth', 'network-login', 'content-mismatch'] as const)('offers diagnosis and local steps in the %s dialog', (downloadIssue) => {
+    const [baseTool] = blankSnapshot('checking').tools
+    const reason = downloadIssue === 'content-mismatch' ? 'integrity-or-trust' : 'network'
+    const status = { kind: 'failed', task: 'install', reason, downloadIssue, shortLabel: '', title: '', detail: '' } as const
+    const tools = toAgentTools({ accountLabel: '', tools: [{ ...baseTool, status }] }, {}, 'windows')
+    const html = renderToStaticMarkup(<AgentsPage {...base} tools={tools} openToolId={baseTool.id} onCheckNetwork={doNothing} />)
+    expect(html).toContain('>检测网络</button>')
+    expect(html).toContain('>查看步骤</button>')
+  })
+
   it('offers a single shared image skill switch without requiring an installed CLI', () => {
     const props = { ...base, tools: [], moreTools: [], onSwitchImageSkill: doNothing }
     const html = renderToStaticMarkup(<AgentsPage {...props} imageSkillAccount="paused" />)

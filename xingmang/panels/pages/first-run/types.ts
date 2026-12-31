@@ -1,3 +1,4 @@
+import type { InstallDownloadIssue } from '../../../core/first-run-contract'
 import type { ProviderLogoName } from '../../ui/ProviderLogo'
 
 export interface InstallTarget {
@@ -37,6 +38,7 @@ export type InstallView =
       /** 因余额不足停下以后，余额已经有了。原处点一次就继续，不用再去充值。 */
       credited?: boolean
       networkTimeout?: true
+      downloadIssue?: InstallDownloadIssue
       percent: number | null
       disk?: InstallDiskSpace
       problemCode?: string

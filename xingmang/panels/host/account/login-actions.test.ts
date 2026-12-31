@@ -25,13 +25,14 @@ describe('login actions', () => {
     it.each([
       ['连接账号服务超时，请检查网络后重试。', 'P05-app-time'],
       ['系统中设置的代理无法连接，请检查代理或加速设置后重试。', 'P05-app-proxy'],
+      ['当前网络需要先登录认证，或请求被网络拦截。请先在浏览器中完成上网认证，或检查「网络设置」。', 'P05-app-net'],
       ['设备当前未连接网络，请先连接网络后重试。', 'P05-app-net'],
       ['本次连接的安全证书日期不符。', 'P05-app-cert'],
     ])('preserves the network guidance and %s on typed, remembered and saved-account attempts', async (customerMessage, problemCode) => {
       const fail = async () => ({ ok: false as const, error: { code: 'NETWORK_ERROR' as const, customerMessage, retryable: true, problemCode } })
       const { actions } = open({ login: fail, switchSavedAccount: fail }, site)
       for (const result of [await actions.onSubmit({ ...typed, site }), await actions.onSubmit({ ...typed, site, useSavedPassword: true, password: '' }), await actions.onSelectSavedAccount('s8')]) {
-        expect(result).toMatchObject({ error: { message: customerMessage, problemCode, highlightBox: false, action: { kind: 'network-settings' } } })
+        expect(result).toMatchObject({ error: { message: customerMessage, problemCode, highlightBox: false, action: { kind: 'network-settings', label: '网络设置' } } })
         expect(result).not.toHaveProperty('clearSavedPassword')
       }
     })

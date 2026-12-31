@@ -72,6 +72,7 @@ export function markUnfinishedInstall(home: Pick<FirstRunHome, 'snapshot' | 'cre
 }
 
 interface FirstRunHomeOptions extends Pick<PendingControlOptions, 'notify' | 'onOpenConversation' | 'onOpenPending' | 'onLeavePending'> {
+  onCheckNetwork?(): void
   readonly installAccount?: InstallAccountActions
   readonly owner: string | null
   readonly firstRun: UiDomainApi<FirstRunDomainService> | undefined
@@ -137,9 +138,9 @@ export function useFirstRunHome(options: FirstRunHomeOptions): FirstRunHome | nu
     target: toTarget(provider),
     notice,
     install: view ?? { status: 'missing' },
-    // 还没有检测网络、查看步骤的页面，那两颗按钮不摆。
     actions: {
       onInstall: () => control.install(),
+      onCheckNetwork: options.onCheckNetwork,
       onSignIn: installAccount?.signIn,
       onTopup: installAccount && ((providerId = effectiveProviderId ?? undefined) => {
         if (providerId) installAccount.topup({ providerId, defaultProviderId: effectiveProviderId })

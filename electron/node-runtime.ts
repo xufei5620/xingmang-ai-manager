@@ -34,7 +34,8 @@ import {
 } from './windows-elevation'
 import { compareVersionsBy, minimumSupportedNodeVersion, nodeVersionStatus, parseNodeReleaseVersion } from './versions'
 import { errorCodeClause, loggedFailureNextStep } from './failure-wording'
-import { classifyNetworkFailure, networkFailureCode } from './network-failure'
+import { classifyNetworkFailure, isNetworkAuthenticationResponse, isProxyAuthFailure, networkFailureCode } from './network-failure'
+import { classifyInstallDownloadIssue, installDownloadMessages } from './install-download-issue'
 import { discardResponseBody, readBoundedResponseText } from './bounded-response'
 import { readBoundedFileDigest } from './bounded-file'
 import { assertSafeDataFile } from './safe-local-data'
@@ -489,17 +490,36 @@ function elevationDeclined(error: unknown): boolean {
   return error instanceof Error && elevationDeclinedSentence.test(error.message)
 }
 
+/** 保留原始校验结果供本机日志使用，不能把签名或执行前的复核失败也说成下载内容不符。 */
+class NodeDownloadError extends Error {
+  constructor(readonly issue: 'network-login' | 'content-mismatch', message: string) {
+    super(message)
+  }
+}
+
+function nodeDownloadFailure(response: Response): Error {
+  const message = `HTTP ${response.status}`
+  return (response.status === 401 || response.status === 403) && isNetworkAuthenticationResponse(response.status, response.headers.get('content-type'))
+    ? new NodeDownloadError('network-login', message) : new Error(message)
+}
+
 function nodeInstallFailureReason(error: unknown): { rank: number; sentence: string } {
+  if (error instanceof NodeDownloadError) return { rank: 2, sentence: installDownloadMessages[error.issue] }
+  const connection = classifyNetworkFailure(error)
+  // Electron 的 “Redirect was cancelled” 指跳转被拒，不能让下面的安装器把它解释成客户取消了授权。
+  if (connection === 'intercepted') return { rank: 2, sentence: installDownloadMessages['network-login'] }
   const reason = errorText(error)
   if (windowsInstallerSentences.test(reason)) return { rank: 0, sentence: withFullStop(reason) }
   if (/安装后的 Node\.js/.test(reason)) return { rank: 1, sentence: '安装完成后未找到可用的 Node.js。请重启电脑后再次检查；如仍无法使用，请联系客服。' }
   if (/SHA-256|数字签名|签名|校验后发生变化|安装包大小无效|内容过小|下载不完整|超过 160 MB/.test(reason)) {
     return { rank: 2, sentence: '下载的安装包未通过校验，已删除。请点击「重试」；如持续出现，请更换网络。' }
   }
+  const issue = isProxyAuthFailure(error) ? 'proxy-auth' : classifyInstallDownloadIssue(reason, connection)
+  if (issue) return { rank: 2, sentence: installDownloadMessages[issue] }
   const status = /^HTTP (\d{3})$/.exec(reason)?.[1]
   // 连上了、下载源那边自己出错，跟这台电脑的网络无关；说成「网络不通」会和错误框「下载源暂时出错」打架。
   if (status && status.startsWith('5')) return { rank: 4, sentence: `下载安装包时下载源出错（错误码 HTTP ${status}）。请几分钟后点击「重试」。` }
-  if (classifyNetworkFailure(error) || /fetch failed|请求超时|服务器返回了空响应|服务器没有返回安装包内容/.test(reason)) {
+  if (connection || /fetch failed|请求超时|服务器返回了空响应|服务器没有返回安装包内容/.test(reason)) {
     const code = networkFailureCode(error)
     return { rank: 3, sentence: `下载安装包时网络不通${code ? `（错误码 ${code}）` : ''}。请检查网络后点击「重试」。` }
   }
@@ -1253,7 +1273,7 @@ async function fetchLimitedText(
     }, dependencies.fetch)
     if (!response.ok) {
       discardResponseBody(response.body)
-      throw new Error(`HTTP ${response.status}`)
+      throw nodeDownloadFailure(response)
     }
     if (!response.body) throw new Error('服务器返回了空响应')
     return await readBoundedResponseText(response, maximumBytes, '服务器', {
@@ -1276,6 +1296,7 @@ async function downloadMsi(
   options.signal?.addEventListener('abort', abort, { once: true })
   // #1061 第5条：3 分钟没进展才停，30 分钟兜底；到点的那句还是「安装包下载超时」。
   const deadline = createDownloadDeadline('安装包下载超时', (reason) => controller.abort(reason))
+  let receivedPage = false
   const percentOf = (size: number, total: number | null) => total ? Math.min(99, (size / total) * 100) : null
   try {
     throwIfAborted(options.signal)
@@ -1291,12 +1312,13 @@ async function downloadMsi(
         headers: { Accept: 'application/octet-stream', ...headers },
       }, dependencies.fetch),
       acceptResponse: (response) => {
-        if (!response.ok) throw new Error(`HTTP ${response.status}`)
+        if (!response.ok) throw nodeDownloadFailure(response)
+        receivedPage = isNetworkAuthenticationResponse(response.status, response.headers.get('content-type'))
         if (!response.body) throw new Error('服务器没有返回安装包内容')
         const declaredLengthHeader = response.headers.get('content-length')
         const declaredLength = declaredLengthHeader === null ? null : Number(declaredLengthHeader)
         if (declaredLength !== null && (!Number.isSafeInteger(declaredLength) || declaredLength < minimumMsiBytes)) {
-          throw new Error('服务器返回的安装包大小无效')
+          throw new NodeDownloadError(receivedPage ? 'network-login' : 'content-mismatch', '服务器返回的安装包大小无效')
         }
         if (declaredLength !== null && declaredLength > maximumMsiBytes) {
           throw new Error('安装包超过 160 MB 安全限制')
@@ -1323,7 +1345,7 @@ async function downloadMsi(
         totalBytes: total,
       }),
     })
-    if (download.size < minimumMsiBytes) throw new Error('下载的安装包内容过小')
+    if (download.size < minimumMsiBytes) throw new NodeDownloadError(receivedPage ? 'network-login' : 'content-mismatch', '下载的安装包内容过小')
     if (download.total !== null && download.size !== download.total) throw new Error('安装包下载不完整')
     return { sha256: download.sha256.toString('hex'), size: download.size }
   } finally {
@@ -1436,6 +1458,7 @@ async function installFromSource(
     options.signal,
   )
   const release = parseNodeReleaseIndex(index, architecture)
+  if (!release && isNetworkAuthenticationResponse(200, null, index)) throw new NodeDownloadError('network-login', 'Node.js 版本列表返回了网页')
   if (!release) throw new Error(`${source.label}没有可用于 Windows ${architecture} 的有效 LTS 安装包`)
   const releaseDirectory = `${release.version}/`
   const checksums = await fetchLimitedText(
@@ -1445,6 +1468,7 @@ async function installFromSource(
     options.signal,
   )
   const expectedSha256 = parseNodeShasums(checksums, release.fileName)
+  if (!expectedSha256 && isNetworkAuthenticationResponse(200, null, checksums)) throw new NodeDownloadError('network-login', 'Node.js 校验清单返回了网页')
   if (!expectedSha256) throw new Error(`${source.label}校验清单中没有唯一、有效的 MSI SHA-256`)
   // Keep fallback downloads separate when a failed source leaves a partial file.
   const msiPath = path.join(temporaryDirectory, `${source.id}-${release.fileName}`)
@@ -1467,7 +1491,7 @@ async function installFromSource(
     message: '正在校验安装包完整性和官方数字签名',
     percent: null,
   })
-  if (download.sha256 !== expectedSha256) throw new Error('Node.js 安装包 SHA-256 校验失败')
+  if (download.sha256 !== expectedSha256) throw new NodeDownloadError('content-mismatch', 'Node.js 安装包 SHA-256 校验失败')
   const protectedStaging = nodeRuntimeStagingRequiresProtectedDirectory(options.temporaryDirectoryMode)
   if (process.platform === 'win32' && protectedStaging
     && !isRegisteredTrustedManagedWindowsPath(temporaryDirectory)) {

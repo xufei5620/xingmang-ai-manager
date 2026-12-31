@@ -5,6 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { PassThrough } from 'node:stream'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { networkAuthenticationMessage } from '../../network-failure'
 import { relayQuotaFailureMessages } from '../../relay-quota-failure'
 import { createNativeChatGuard } from '../guard'
 import {
@@ -614,6 +615,7 @@ describe('claude native-chat adapter (offline + guard integration)', () => {
       [403, 'Unauthorized to access group private-demo', 'MODEL_UNAVAILABLE', '不能使用这个分组'],
       [400, 'maximum context length reached', 'CONTEXT_FULL', '上下文'],
       [413, 'payload too large', 'ATTACHMENT_LIMIT_EXCEEDED', '新建对话'],
+      [407, 'private-demo', 'NETWORK_ERROR', networkAuthenticationMessage],
       [503, 'no available channel for private-demo', 'MODEL_TEMPORARILY_UNAVAILABLE', '换一个模型'],
     ] as const) {
       fetchImpl.mockResolvedValueOnce(Response.json({ error: { message } }, { status }))
@@ -623,7 +625,7 @@ describe('claude native-chat adapter (offline + guard integration)', () => {
       expect.soft(events.at(-1)).toMatchObject({ error: { code, customerMessage: expect.stringContaining(reason) } })
     }
     expect(JSON.stringify(events)).not.toContain('private-demo')
-    expect(fetchImpl).toHaveBeenCalledTimes(4)
+    expect(fetchImpl).toHaveBeenCalledTimes(5)
   })
 
   it('keeps bare 401s out of quota receipts when Claude only emits a synthetic error', async () => {
@@ -2334,6 +2336,7 @@ rl.on('line', async (line) => {
       ['STDIN_CLOSED', 'TOOL_EXITED', 'continue'],
       ['INSUFFICIENT_BALANCE', 'MODEL_TEMPORARILY_UNAVAILABLE', 'retry'],
       [403, 'INSUFFICIENT_BALANCE', 'topup', 'Insufficient account balance'],
+      [407, 'NETWORK_ERROR', 'retry'],
       [408, 'NETWORK_ERROR', 'retry'],
       [402, 'MODEL_TEMPORARILY_UNAVAILABLE', 'retry'],
       [429, 'CHAT_ALLOWANCE_LIMIT', 'configure-tool', 'API key 额度已用完'],
@@ -2353,7 +2356,8 @@ rl.on('line', async (line) => {
         nativeSessionId, requestId: `switch-${reason}`, permissionMode: 'ask',
         text: 'must not be sent', modelId: 'claude-sonnet-4-6',
       }).catch((error: unknown) => error)
-      const message = code === 'MODEL_UNAVAILABLE' ? '这个型号现在用不了，请换一个' : NATIVE_CHAT_CUSTOMER_MESSAGES[code]
+      const message = reason === 407 ? networkAuthenticationMessage
+        : code === 'MODEL_UNAVAILABLE' ? '这个型号现在用不了，请换一个' : NATIVE_CHAT_CUSTOMER_MESSAGES[code]
       expect(failure).toBeInstanceOf(NativeChatAdapterError)
       expect(failure).toMatchObject({ code, message })
       if (code === 'INSUFFICIENT_BALANCE') expect(failure).toMatchObject({ actionHint })
@@ -2366,6 +2370,6 @@ rl.on('line', async (line) => {
       expect(gateway.getLastObservedFailure()).toBeUndefined()
       expect(sendUserMessage).not.toHaveBeenCalled()
     }
-    expect(fetchImpl).toHaveBeenCalledTimes(6)
+    expect(fetchImpl).toHaveBeenCalledTimes(7)
   })
 })

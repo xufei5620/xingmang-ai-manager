@@ -580,6 +580,55 @@ describe('AI image service', () => {
     expect(fetchImpl).toHaveBeenCalledOnce()
   })
 
+  it('retracts the image dispatch on proxy authentication even if the 407 body breaks', async () => {
+    const body = new ReadableStream<Uint8Array>({ start(controller) { controller.error(new Error('net::ERR_TUNNEL_CONNECTION_FAILED')) } })
+    const send = vi.fn<typeof fetch>().mockResolvedValue(new Response(body, { status: 407 }))
+    const { service } = setup(send)
+    const dispatched: boolean[] = []
+    const result = service.edit(4, {
+      requestId: 'proxy-edit', group: '生图分组', model: 'gpt-image-2', prompt: '改一下', sourceAssetIds: ['a'.repeat(43)],
+    }, { onStage: () => undefined, onRelayDispatch: (sent) => { dispatched.push(sent) } })
+    await expect(result).rejects.toThrow(/当前网络需要先登录认证，或请求被网络拦截.*网络设置/)
+    await expect(result).rejects.not.toThrow(/不明确|重复提交|扣费/)
+    expect(dispatched).toEqual([true, false])
+    expect(send).toHaveBeenCalledOnce()
+  })
+
+  it.each([
+    ['a login page', () => new Response('<!DOCTYPE html><title>private</title>')],
+    ['a forbidden page', () => new Response('private', { status: 403, headers: { 'content-type': 'text/html' } })],
+    ['a redirect', () => new Response(null, { status: 302 })],
+    ['a redirect blocked by Electron', () => { throw new Error('Attempted to redirect, but redirect policy was \'error\'') }],
+    ['a proxy error without a response', () => { throw new Error('net::ERR_PROXY_AUTH_REQUESTED') }],
+  ] as const)('keeps the image charge warning when network authentication returns %s', async (_label, answer) => {
+    const send = vi.fn<typeof fetch>(async () => answer())
+    const { service } = setup(send)
+    const dispatched: boolean[] = []
+    const result = service.generate(4, {
+      requestId: 'intercepted-image', group: '生图分组', model: 'gpt-image-2', prompt: '图',
+    }, { onStage: () => undefined, onRelayDispatch: (sent) => { dispatched.push(sent) } })
+    await expect(result).rejects.toThrow(/当前网络需要先登录认证，或请求被网络拦截.*网络设置/)
+    await expect(result).rejects.toThrow(/结果不明确.*请勿立即重复提交/)
+    await expect(result).rejects.not.toThrow(/private/)
+    expect(dispatched).toEqual([true])
+    expect(send).toHaveBeenCalledOnce()
+    expect(send.mock.calls[0][1]?.redirect).toBe('error')
+  })
+
+  it('keeps valid image receipts and model refusals even with a misleading HTML content type', async () => {
+    const headers = { 'content-type': 'text/html' }
+    const send = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response('{"data":[{"b64_json":"aGVsbG8="}]}', { headers }))
+      .mockResolvedValueOnce(new Response('{"error":{"message":"forbidden"}}', { status: 403, headers }))
+      .mockResolvedValueOnce(new Response('<html>maintenance</html>', { status: 503, headers }))
+    const { service } = setup(send)
+    const input = { requestId: 'receipt', group: '生图分组', model: 'gpt-image-2', prompt: '图' }
+    await expect(service.generate(4, input)).resolves.toMatchObject([{ assetId: 'asset-b64' }])
+    await expect(service.generate(4, input)).rejects.toThrow('暂无该生图模型权限')
+    await expect(service.generate(4, input)).rejects.toThrow(/^生图提交结果不明确/)
+    expect(send).toHaveBeenCalledTimes(3)
+  })
+
   it('reports offline and retracts the dispatch when generation stops before sending', async () => {
     const send = vi.fn<typeof fetch>().mockRejectedValue(new Error('net::ERR_INTERNET_DISCONNECTED'))
     const routed = createRelayLineFetch({

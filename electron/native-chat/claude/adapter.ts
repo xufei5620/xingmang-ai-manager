@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { CHAT_ATTACHMENT_LIMITS } from '../../ai-chat-attachments'
+import { networkAuthenticationMessage } from '../../network-failure'
 import type { ResolveCliCommandOptions } from '../../tool-installation'
 import type { WindowsCliExecutionMode } from '../../windows-elevation'
 import {
@@ -3229,7 +3230,10 @@ export function createClaudeNativeChatAdapter(
           }
           const controlCode = isPlainRecord(modelErr) ? modelErr.errorCode : undefined
           if (controlCode === 'TIMEOUT' || gatewayCode === 'NETWORK_ERROR') {
-            throw new NativeChatAdapterError('NETWORK_ERROR', NATIVE_CHAT_CUSTOMER_MESSAGES.NETWORK_ERROR, {
+            const message = gatewayFailure?.detail === networkAuthenticationMessage
+              ? networkAuthenticationMessage : NATIVE_CHAT_CUSTOMER_MESSAGES.NETWORK_ERROR
+            throw new NativeChatAdapterError('NETWORK_ERROR', message, {
+              customerMessage: message,
               retryable: true,
             })
           }

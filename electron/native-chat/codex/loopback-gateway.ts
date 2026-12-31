@@ -7,6 +7,7 @@ import {
   readBoundedResponseChunks,
   requestWithAbort,
 } from '../../bounded-response'
+import { inspectNetworkPagePrefix, isNetworkAuthenticationFailure, isNetworkAuthenticationResponse, networkAuthenticationMessage } from '../../network-failure'
 import { redactSecretShapes } from '../../redaction-patterns'
 import { extractRelayErrorDetail } from '../../relay-quota-failure'
 import {
@@ -577,6 +578,16 @@ export async function startCodexLoopbackGateway(
         }
       }
 
+      // Give the tool a non-retryable local refusal instead of a proxy challenge or portal page.
+      const rejectNetworkAuthentication = (statusCode: number) => {
+        setErrorForRequest({ statusCode, code: 'NETWORK_ERROR', message: networkAuthenticationMessage })
+        if (res.headersSent || res.writableEnded || res.destroyed) return
+        res.setHeader('x-should-retry', 'false')
+        writeJsonResponse(res, statusCode, {
+          error: { message: networkAuthenticationMessage, type: 'network_error', code: 'NETWORK_ERROR' },
+        })
+      }
+
       activeRequests.set(controller, res)
       const timeout = createLoopbackRequestTimeout({
         connectTimeoutMs,
@@ -648,7 +659,14 @@ export async function startCodexLoopbackGateway(
         )
         timeout.onHeadersReceived()
 
-        if ((upstreamResponse.status >= 300 && upstreamResponse.status < 400) || upstreamResponse.type === 'opaqueredirect') {
+        const redirect = upstreamResponse.status >= 300 && upstreamResponse.status < 400
+        const contentType = upstreamResponse.headers.get('content-type') || 'application/json; charset=utf-8'
+        if (upstreamResponse.type === 'opaqueredirect' || isNetworkAuthenticationResponse(upstreamResponse.status, contentType)) {
+          discardResponseBody(upstreamResponse.body)
+          rejectNetworkAuthentication(redirect || upstreamResponse.type === 'opaqueredirect' ? 502 : 403)
+          return
+        }
+        if (redirect) {
           discardResponseBody(upstreamResponse.body)
           setErrorForRequest({
             statusCode: 502,
@@ -677,11 +695,14 @@ export async function startCodexLoopbackGateway(
             throw new Error('未能完整读取上游错误响应')
           }
           const errText = errBytes.toString('utf8')
+          if (isNetworkAuthenticationResponse(upstreamResponse.status, contentType, errText)) {
+            rejectNetworkAuthentication(403)
+            return
+          }
           const recorded = buildUpstreamErrorRecord(upstreamResponse.status, errText, targetApiKey)
           setErrorForRequest(recorded)
           const safeOutText = redactSecret(errText, targetApiKey)
           if (!res.writableEnded && !res.destroyed) {
-            const contentType = upstreamResponse.headers.get('content-type') || 'application/json; charset=utf-8'
             res.writeHead(upstreamResponse.status, {
               'content-type': contentType,
               'cache-control': 'no-store',
@@ -692,15 +713,18 @@ export async function startCodexLoopbackGateway(
           return
         }
 
-        const contentType = upstreamResponse.headers.get('content-type') || 'application/json; charset=utf-8'
         const isSse = contentType.toLowerCase().includes('text/event-stream')
-        if (!res.writableEnded && !res.destroyed) {
+        // Hold only a possible split HTML tag, never an SSE event or a JSON object.
+        let pendingPrefix: Buffer | undefined
+        const writeSuccessHeaders = () => {
+          if (res.headersSent || res.writableEnded || res.destroyed) return
           res.writeHead(upstreamResponse.status, {
             'content-type': contentType,
             'cache-control': 'no-store',
             ...(forwardedTurnState ? { 'x-codex-turn-state': forwardedTurnState } : {}),
           })
         }
+        if (isSse) writeSuccessHeaders()
 
         const sseDecoder = isSse ? new StringDecoder('utf8') : null
         let answerStarted = false
@@ -738,6 +762,23 @@ export async function startCodexLoopbackGateway(
           maxResponseBytes,
           'Codex upstream stream',
           async (chunk) => {
+            if (!res.headersSent) {
+              const prefix = pendingPrefix ? Buffer.concat([pendingPrefix, chunk.subarray(0, 2048)]) : Buffer.from(chunk.subarray(0, 2048))
+              const page = inspectNetworkPagePrefix(upstreamResponse.status, prefix.toString('utf8'))
+              if (page === undefined) {
+                pendingPrefix = prefix
+                return
+              }
+              if (page) {
+                rejectNetworkAuthentication(403)
+                throw new Error(networkAuthenticationMessage)
+              }
+              writeSuccessHeaders()
+              if (pendingPrefix) {
+                await writeChunkWithBackpressure(res, pendingPrefix, timeout.signal)
+                pendingPrefix = undefined
+              }
+            }
             if (isSse && sseDecoder) {
               let remaining = sseDecoder.write(chunk)
               if (sseLineOverflow) {
@@ -784,6 +825,8 @@ export async function startCodexLoopbackGateway(
           { guard: { signal: timeout.signal, onChunk: () => timeout.onChunk() } },
         )
 
+        writeSuccessHeaders()
+        if (pendingPrefix) await writeChunkWithBackpressure(res, pendingPrefix, timeout.signal)
         if (isSse && sseDecoder) {
           const tail = sseDecoder.end()
           const finalText = sseLineOverflow ? '' : sseBuffer + tail
@@ -815,6 +858,9 @@ export async function startCodexLoopbackGateway(
               code: 'NETWORK_ERROR',
               message: timeoutPhase === 'connect' ? 'Upstream connection timed out' : 'Upstream idle timed out',
             })
+          } else if (!blockedByTurnGate && !res.headersSent && isNetworkAuthenticationFailure(error)) {
+            rejectNetworkAuthentication(502)
+            return
           } else if (isRedirectError(error)) {
             setErrorForRequest({
               statusCode: 502,

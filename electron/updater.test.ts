@@ -732,7 +732,78 @@ describe('updater service', () => {
     service.dispose()
   })
 
-  it('reports an actionable error when latest.yml is routed to the website SPA', async () => {
+  it.each([
+    ['a wrapped proxy challenge', new Error('check failed', { cause: { statusCode: 407 } })],
+    ['a proxy challenge without a status field', new Error('HttpError: 407 Proxy Authentication Required')],
+    ['proxy authentication rejected by Chromium', new Error('net::ERR_PROXY_AUTH_UNSUPPORTED')],
+    ['an unexpected redirect', new Error('unexpected redirect')],
+    ['the redirect limit', new Error('Too many redirects (> 10)')],
+    ['a rejected login redirect', Object.assign(new Error('Found'), { statusCode: 302 })],
+    ['a forbidden page', Object.assign(new Error('403 Forbidden'), {
+      statusCode: 403, description: 'method: GET url: https://example.test/latest.yml\n\nData:\n<html>portal-private</html>',
+    })],
+    ['an authentication page header', Object.assign(new Error('401 Unauthorized\nHeaders: {"content-type":["text/html"]}'), { statusCode: 401 })],
+  ])('explains network authentication during an update check for %s without retrying directly', async (_label, error) => {
+    const client = new FakeUpdater()
+    client.checkForUpdates.mockImplementationOnce(async () => {
+      client.emit('error', error)
+      throw error
+    })
+    const retryWithoutProxy = vi.fn(async () => {})
+    const service = createUpdaterService(client, { currentVersion: '1.0.0', isPackaged: true, retryWithoutProxy })
+    const messages: string[] = []
+    service.subscribe((snapshot) => {
+      if (snapshot.error) messages.push(snapshot.error.message)
+    })
+    const state = await service.check({ manual: true })
+    expect(state).toMatchObject({ phase: 'error', failedStep: 'check' })
+    expect(state.error?.message).toMatch(/当前网络需要先登录认证，或请求被网络拦截.*网络设置/)
+    expect(messages.length).toBeGreaterThan(0)
+    expect(messages.every((message) => message === state.error?.message)).toBe(true)
+    expect(JSON.stringify(state.error)).not.toMatch(/portal-private|并非本机问题/)
+    expect(client.checkForUpdates).toHaveBeenCalledOnce()
+    expect(retryWithoutProxy).not.toHaveBeenCalled()
+    service.dispose()
+  })
+
+  it.each([403, 503])('does not diagnose network authentication for an ordinary HTTP %i error', async (statusCode) => {
+    const client = new FakeUpdater()
+    const body = statusCode === 503 ? '<html>service unavailable</html>' : '{"message":"Forbidden","request":407}'
+    client.checkForUpdates.mockRejectedValueOnce(Object.assign(new Error(body), { statusCode }))
+    const service = createUpdaterService(client, { currentVersion: '1.0.0', isPackaged: true })
+    const state = await service.check({ manual: true })
+    expect(state.phase).toBe('error')
+    expect(state.error?.message).not.toMatch(/网络设置|登录认证/)
+    service.dispose()
+  })
+
+  it('limits the HTML signal to the check that received it when the updater loses the response body', async () => {
+    const client = new FakeUpdater()
+    const check = { authentication: false, stop: vi.fn() }
+    const observeCheck = vi.fn(() => ({ ...check }))
+    client.checkForUpdates.mockImplementation(async () => {
+      client.emit('checking-for-update')
+      const error = Object.assign(new Error('does not have a valid semver version: "undefined"'), { code: 'ERR_UPDATER_INVALID_VERSION' })
+      client.emit('error', error)
+      throw error
+    })
+    const service = createUpdaterService(client, { currentVersion: '1.0.0', isPackaged: true, observeCheck })
+    check.authentication = true
+    const first = await service.check({ manual: true })
+    check.authentication = false
+    client.checkForUpdates.mockRejectedValueOnce(new Error('net::ERR_NAME_NOT_RESOLVED'))
+    const earlyFailure = await service.check({ manual: true })
+    const second = await service.check({ manual: true })
+    expect(first.error?.message).toMatch(/当前网络需要先登录认证，或请求被网络拦截.*网络设置/)
+    expect(earlyFailure.error?.message).toBe(updateNetworkFailureMessages.dns)
+    expect(second.error?.code).toBe('ERR_UPDATER_INVALID_VERSION')
+    expect(second.error?.message).not.toContain('网络设置')
+    expect(check.stop).toHaveBeenCalledTimes(2)
+    expect(client.checkForUpdates).toHaveBeenCalledTimes(3)
+    service.dispose()
+  })
+
+  it('explains network authentication when latest.yml is replaced by an HTML page', async () => {
     const client = new FakeUpdater()
     client.checkForUpdates.mockRejectedValueOnce(new Error(
       'YAMLException: unexpected token "<" while parsing <!doctype html>',
@@ -749,7 +820,7 @@ describe('updater service', () => {
       phase: 'error',
       error: {
         code: 'UPDATE_ERROR',
-        message: '更新服务器当前返回的内容异常，并非本机问题。请稍后重试；如仍无法解决，请联系客服。',
+        message: expect.stringMatching(/当前网络需要先登录认证，或请求被网络拦截.*网络设置/),
         detail: '更新服务器返回了网页而不是 latest.yml',
       },
     })

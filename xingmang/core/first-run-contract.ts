@@ -59,6 +59,9 @@ export const FIRST_RUN_INSTALL_PHASES = [
 
 export type FirstRunInstallPhase = (typeof FIRST_RUN_INSTALL_PHASES)[number]
 
+/** 仅用于安装失败后的提示，不改变重试和下载源选择。 */
+export type InstallDownloadIssue = 'proxy-auth' | 'network-login' | 'content-mismatch'
+
 export type FirstRunInstallFailureKind =
   | 'network'
   | 'antivirus-or-permission'
@@ -89,6 +92,7 @@ export interface FirstRunInstallState {
   readonly providerId: string | null
   readonly phase: FirstRunInstallPhase
   readonly failureKind: FirstRunInstallFailureKind | null
+  readonly downloadIssue?: InstallDownloadIssue
   /** 仅在安装器确认连接超时时给。没有问题编号也能说清超时。 */
   readonly networkTimeout?: true
   /** 已装好并核实配置，只需重读可用模型，不要重装。 */

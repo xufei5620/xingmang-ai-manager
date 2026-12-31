@@ -281,7 +281,7 @@ export function ConversationPage(props: ConversationPageProps) {
   const { provider } = composer
   const modelName = provider.models.find(({ id }) => id === (detail?.modelId ?? composer.selection.modelId))?.name
   const canChangeModel = provider.models.length > 0
-  const identity = { providerName: provider.name, providerLogo: provider.logo, modelName, canChangeModel, canCompact: !!composer.onCompact }
+  const identity = { providerName: provider.name, providerLogo: provider.logo, modelName, canChangeModel, canCompact: !!composer.onCompact, canOpenNetworkSettings: props.canOpenNetworkSettings }
   const refusedModelId = outgoing?.status.kind === 'blocked' ? outgoing.status.modelId : undefined
   const refusedModelName = refusedModelId && provider.models.find(({ id }) => id === refusedModelId)?.name
   const request = detail?.pendingRequest ?? undefined

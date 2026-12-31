@@ -171,6 +171,14 @@ function installFakeBridge() {
       listConversations: async () => ok({ items: setup.answering ? [conversation()] : setup.answered ? [conversation({ runState: 'idle', activeTurnId: null })] : [], nextCursor: null }),
       getConversation: record('getConversation', async ({ conversationId }) => {
         const { createFakeConversation, createFakeMessage } = await import('/xingmang/panels/host/fake-bridge.ts')
+        if (setup.networkAuthentication) {
+          const customerMessage = '当前网络需要先登录认证，或请求被网络拦截。请先在浏览器中完成上网认证，或检查「网络设置」。'
+          const failure = { code: 'NETWORK_ERROR', customerMessage, retryable: true }
+          return ok(createFakeConversation(conversationId, { messages: [
+            createFakeMessage('question', 'turn', 'user', '整理一下这份笔记'),
+            { ...createFakeMessage('failed', 'turn', 'system', customerMessage), status: 'failed', failure, hasProgress: false, requestSent: true },
+          ] }))
+        }
         return ok(createFakeConversation(conversationId, { messages: [createFakeMessage('answer', 'turn', 'assistant', '通知里的回复')] }))
       }),
       removeConversation: record('removeConversation', async ({ conversationId }) => ok({ conversationId, removed: true })),
@@ -930,6 +938,24 @@ export default function register({ check, open, visit }) {
     assert.deepEqual(await called(page, 'getConversation'), [[{ conversationId: 'finished' }]])
     assert.equal((await called(page, 'takeRequested')).length, 2)
   }
+
+  check('a network authentication notice opens network settings without resending the conversation', async (page) => {
+    await openHost(page, { ...notificationSetup, networkAuthentication: true })
+    await page.evaluate(() => {
+      window.xingmangUi.chat.sendMessage = async () => { window.fakeHost.calls.push(['sendMessage']) }
+      window.fakeHost.requestConversation('finished')
+    })
+    const notice = page.locator('.conversation-notice')
+    await notice.waitFor()
+    assert.match(await notice.innerText(), /当前网络需要先登录认证，或请求被网络拦截/)
+    assert.match(await notice.innerText(), /重试可能再次扣费/)
+    await notice.getByRole('button', { name: '网络设置' }).click()
+    await settings(page).getByRole('heading', { name: '网络设置' }).waitFor()
+    await page.keyboard.press('Escape')
+    await settings(page).waitFor({ state: 'detached' })
+    await notice.getByRole('button', { name: '重试' }).waitFor()
+    assert.deepEqual(await called(page, 'sendMessage'), [])
+  })
 
   check('a tray update request changes the current settings window but leaves a confirmation alone', async (page) => {
     for (const platform of ['windows', 'macos']) {

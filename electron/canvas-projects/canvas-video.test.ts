@@ -320,6 +320,22 @@ describe('canvas video', () => {
     expect(f.asked).toEqual({ polls: 0, downloads: 0 })
   })
 
+  it('keeps network authentication guidance and the correct video charge state after reopening', async () => {
+    const f = await videoFixture()
+    const { service, host } = f.open()
+    f.answers.submit = () => new Response(null, { status: 407 })
+    dataOf(await service.generateVideo(f.input()))
+    await f.idle(host)
+    f.answers.submit = () => new Response('<html>private</html>', { status: 200 })
+    dataOf(await service.generateVideo(f.input()))
+    await f.idle(host)
+    const [blocked, unclear] = await listed(f.open())
+    expect(blocked).toMatchObject({ status: 'failed', charge: 'not-charged', customerMessage: expect.stringContaining('网络设置') })
+    expect(unclear).toMatchObject({ status: 'unconfirmed', charge: 'unknown', customerMessage: expect.stringMatching(/网络设置.*可能已扣费.*不要急着重做/) })
+    expect(f.sent).toHaveLength(2)
+    expect(f.asked).toEqual({ polls: 0, downloads: 0 })
+  })
+
   it('tells a refused order from one that never went out', async () => {
     const f = await videoFixture()
     const opened = f.open()

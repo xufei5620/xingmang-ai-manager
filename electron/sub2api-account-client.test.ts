@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import { describe, it } from 'vitest'
 import { createSub2ApiAccountClient, createSub2ApiSessionExecutor, provisionSub2ApiManagedCliKeys, type Sub2ApiAccountClientOptions } from './sub2api-account-client'
 import { parseRealmSavedAccount, RealmAccountError, type RealmSavedAccount } from './realm-account'
-import { networkFailureMessages, proxyAuthRequiredMessage } from './network-failure'
+import { networkAuthenticationMessage, networkFailureMessages, proxyAuthRequiredMessage } from './network-failure'
 
 const secret = 'private-access-token'
 const user = { id: 7, username: 'api-user', email: 'user@example.test', balance: 12.5, status: 'active' }
@@ -304,10 +304,26 @@ describe('sub2api user-account adapter', () => {
       hasCode('NETWORK')(error) && (error as Error).message === networkFailureMessages.dns)
   })
   // 代理要账号密码（D32）：叫人去开代理软件说错了，换成单子上那句。
-  it('says the proxy wants a user name and password when Chromium could not answer its challenge', async () => {
-    const example = fixture([new Error('net::ERR_PROXY_AUTH_UNSUPPORTED')])
+  it('offers network settings for a proxy challenge during login and preserves normal profile guidance', async () => {
+    const challenge = new Error('net::ERR_PROXY_AUTH_UNSUPPORTED')
+    const example = fixture([challenge, challenge])
     await assert.rejects(example.client.authenticate(input, signal()), (error: unknown) =>
+      hasCode('NETWORK')(error) && (error as Error).message === networkAuthenticationMessage)
+    await assert.rejects(example.client.getProfile(saved(), signal()), (error: unknown) =>
       hasCode('NETWORK')(error) && (error as Error).message === proxyAuthRequiredMessage)
+  })
+  it('limits login guidance to the first profile check for each candidate in the same operation', async () => {
+    const portal = () => new Response('<html>login</html>', { status: 403, headers: { 'content-type': 'text/html' } })
+    const { client } = fixture([response(auth), response(auth), portal(), portal(), portal(), portal()])
+    const login = signal()
+    const first = await client.authenticate(input, login)
+    const second = await client.authenticate(input, login)
+    const ordinary = (error: unknown) => hasCode('NETWORK')(error) && (error as Error).message !== networkAuthenticationMessage
+    await assert.rejects(client.getProfile(saved(), login), ordinary)
+    await assert.rejects(client.getProfile(second, signal()), ordinary)
+    await assert.rejects(client.getProfile(first, login), (error: unknown) =>
+      hasCode('NETWORK')(error) && (error as Error).message === networkAuthenticationMessage)
+    await assert.rejects(client.getProfile(first, login), ordinary)
   })
   it('keeps the generic message for a server failure that is neither the network nor an outage', async () => {
     const example = fixture([Response.json({ code: 404, message: 'not found' }, { status: 404 })])

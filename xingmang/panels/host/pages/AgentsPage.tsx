@@ -6,6 +6,7 @@ import { agentChatProvider, deepSeekInstalled } from '../../pages/agents/agents-
 import { OwnKeyDialog } from '../../pages/agents/OwnKeyDialog'
 import type { UiDomainApi } from '../bridge'
 import { useOpenActions } from '../open-actions'
+import { diagnosisRequest } from '../page-request'
 import { findNativeTool } from '../tools/native-app'
 import { agentLooks, blankSnapshot, isAgentToolId, toAgentTools } from './agents-view'
 import { defineHostPage, type HostPageProps } from './define'
@@ -97,7 +98,7 @@ function observeAgents(agents: AgentsApi, showToast: HostPageProps['showToast'])
   return observer
 }
 
-function AgentsHostPage({ domains, signedIn, platform, openedId, showToast, navigate, startConversation, restartComputer, installAccount }: HostPageProps<'agents'>) {
+function AgentsHostPage({ domains, signedIn, platform, openedId, showToast, navigate, startConversation, restartComputer, installAccount, openFeatures }: HostPageProps<'agents'>) {
   const { agents } = domains
   const openLocation = useOpenActions(agents)
   const [snapshot, setSnapshot] = useState(() => blankSnapshot('checking'))
@@ -312,6 +313,10 @@ function AgentsHostPage({ domains, signedIn, platform, openedId, showToast, navi
         onDriveChange={doNothing}
         onOpenLocation={forTool((toolId) => void openLocation(toolId, () => agents.openLocation({ toolId }), (text) => showToast({ text, until: untilLoginEnds })))}
         onShowBackups={doNothing}
+        onCheckNetwork={openFeatures.has('help') ? () => {
+          diagnosisRequest.ask(true)
+          navigate('help')
+        } : undefined}
         onSupport={() => navigate('help')}
       />
       {ownKeyToolId && (

@@ -7,6 +7,25 @@ function buttons(code: ChatErrorCode, hasProgress: boolean): ReadonlyArray<strin
 }
 
 describe('why an answer stopped', () => {
+  it('offers network settings for an authenticated portal notice without losing the retry charge warning', () => {
+    const customerMessage = '当前网络需要先登录认证，或请求被网络拦截。请先在浏览器中完成上网认证，或检查「网络设置」。'
+    const cause = { code: 'NETWORK_ERROR', providerName: 'Codex', customerMessage, canOpenNetworkSettings: true, hasProgress: false } as const
+    const sent = describeStop({ ...cause, requestSent: true })
+    expect(sent.title).toBe('当前网络需要先登录认证，或请求被网络拦截')
+    expect(sent.detail).toContain('重试可能再次扣费')
+    expect(sent.actions.map(action => action.label)).toEqual(['网络设置', '重试'])
+    const started = describeStop({ ...cause, hasProgress: true })
+    expect(started.detail).toContain('已保留')
+    expect(started.actions.map(action => action.label)).toEqual(['网络设置', '继续'])
+    const unsent = describeStop({ ...cause, unsent: true, canOpenNetworkSettings: false })
+    expect(unsent.detail).toContain('消息未发送')
+    expect(unsent.detail).toContain('网络设置')
+    expect(unsent.actions.map(action => action.label)).toEqual(['重试'])
+    const unknown = describeStop({ ...cause, customerMessage: customerMessage + 'private' })
+    expect(unknown.title).toBe('网络连接已断开')
+    expect(JSON.stringify(unknown)).not.toMatch(/private|网络设置/)
+  })
+
   it('asks to check a missing turn before continuing without claiming to have recovered it', () => {
     const stopped = { providerName: 'Codex', hasProgress: true, requestSent: true, historyMissing: true }
     for (const reason of ['network-disconnected', 'app-restarted', 'tool-exited'] as const) {

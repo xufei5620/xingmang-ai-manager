@@ -1,8 +1,9 @@
 import { installMinimumFreeBytes, type DiskSpaceReading } from '../disk-space'
 import type { InstallAccountGateError } from '../install-account-gate'
-import { classifyNetworkFailure, networkFailureMessages, officialRegistryUnreachableMarker } from '../network-failure'
+import { classifyInstallDownloadIssue, installDownloadMessages } from '../install-download-issue'
+import { classifyNetworkFailure, networkFailureMessages, officialRegistryUnreachableMarker, proxyAuthRequiredStatus } from '../network-failure'
 import { npmFailureReasonFor } from '../npm-failure-reasons'
-import type { FirstRunDiskSpace, FirstRunInstallFailureKind } from '../ui-bridge/core/first-run-contract'
+import type { FirstRunDiskSpace, FirstRunInstallFailureKind, InstallDownloadIssue } from '../ui-bridge/core/first-run-contract'
 import type { AgentToolFailure } from '../ui-bridge/core/agents-contract'
 import { classifyLocalInstallCheckFailure } from '../usage-stats'
 
@@ -15,6 +16,7 @@ export function describeInstallAccountFailure(error: InstallAccountGateError, ta
 export type FirstRunInstallFailure = { readonly restart: true } | {
   readonly restart: false
   readonly kind: FirstRunInstallFailureKind
+  readonly downloadIssue?: InstallDownloadIssue
   /** 归在同一类里、但下一步不一样的，换成这一句。 */
   readonly message?: string
   /** 只有「这个 Windows 账号自己授不了权」给 false：重新授权一百次也没用，界面据此换一套说法。 */
@@ -51,8 +53,9 @@ function* failureTexts(error: unknown): Iterable<string> {
       break
     }
     if (typeof current !== 'object') break
-    const record = current as { message?: unknown; code?: unknown; errno?: unknown; stderr?: unknown; cause?: unknown }
+    const record = current as { message?: unknown; code?: unknown; errno?: unknown; stderr?: unknown; cause?: unknown; status?: unknown; statusCode?: unknown }
     const parts: string[] = []
+    if ((record.status ?? record.statusCode) === proxyAuthRequiredStatus) parts.push('HTTP 407')
     for (const value of [record.code, record.errno, record.message, record.stderr]) {
       if (typeof value === 'string') parts.push(value.slice(0, 4_000))
     }
@@ -118,6 +121,11 @@ function classifyFailureText(text: string): FirstRunInstallFailure {
   if (connection === 'certDate') return { restart: false, kind: 'unknown', message: networkFailureMessages.certDate }
   if (connection === 'tls' || text.includes('安全证书未通过校验')) {
     return { restart: false, kind: 'unknown', message: '下载时安全证书未通过校验，已停止安装。请更换网络后重试，或联系网络管理员。' }
+  }
+  const downloadIssue = classifyInstallDownloadIssue(text, connection)
+  if (downloadIssue) {
+    const kind = downloadIssue === 'content-mismatch' ? 'integrity-or-trust' : 'network'
+    return { restart: false, kind, downloadIssue, message: installDownloadMessages[downloadIssue] }
   }
   // 连不上官方源时还没核对安装清单，不能凭这句里的“安装清单”判定文件损坏。
   if (text.includes(officialRegistryUnreachableMarker)) return { restart: false, kind: 'network' }

@@ -11,6 +11,7 @@ import {
 import { spawnCodexAppServer, type SpawnAppServerProcess } from '../../codex-remote-process'
 import { redactDiagnosticText } from '../../diagnostics-redaction'
 import { isRecord } from '../../input-guards'
+import { networkAuthenticationMessage } from '../../network-failure'
 import { redactSecretShapes } from '../../redaction-patterns'
 import { extractRelayErrorDetail } from '../../relay-quota-failure'
 import { ensureSafeDataDirectory } from '../../safe-local-data'
@@ -594,7 +595,9 @@ function describeGatewayFailure(
   context?: NativeChatQuotaContext,
 ): Pick<NativeChatNormalizedError, 'code' | 'customerMessage'> {
   if (err.statusCode === 408 || err.code === 'NETWORK_ERROR') {
-    return { code: 'NETWORK_ERROR', customerMessage: NATIVE_CHAT_CUSTOMER_MESSAGES.NETWORK_ERROR }
+    const customerMessage = err.message === networkAuthenticationMessage
+      ? networkAuthenticationMessage : NATIVE_CHAT_CUSTOMER_MESSAGES.NETWORK_ERROR
+    return { code: 'NETWORK_ERROR', customerMessage }
   }
   // Only the original envelope distinguishes the historical site's billing_error from a forwarded message.
   const status = err.inStream ? 200 : err.statusCode

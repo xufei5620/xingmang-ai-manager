@@ -313,6 +313,23 @@ describe('canvas service: generating pictures', () => {
     expect(fixture.relay).toHaveBeenCalledTimes(1)
   })
 
+  it('keeps network authentication guidance and the correct image charge state after reopening', async () => {
+    const f = await canvasServiceFixture()
+    const { service, host } = f.open()
+    f.relay.mockResolvedValueOnce(new Response(null, { status: 407 }))
+      .mockResolvedValueOnce(new Response('<html>private</html>', { status: 403 }))
+    dataOf(await service.generateImages(draw()))
+    await f.idle(host)
+    dataOf(await service.generateImages(draw()))
+    await f.idle(host)
+    const reopened = f.open().service
+    const [blocked, unclear] = dataOf(await reopened.listTurns({ place: 'image' })).map((turn) => turn.outputs[0])
+    expect(blocked).toMatchObject({ status: 'failed', charge: 'not-charged', customerMessage: expect.stringContaining('网络设置') })
+    expect(unclear).toMatchObject({ status: 'unconfirmed', charge: 'unknown', customerMessage: expect.stringMatching(/网络设置.*可能已扣费.*不要急着重做/) })
+    expect(await reopened.generateImages(draw({ retryOutputId: unclear.outputId }))).toMatchObject({ ok: false, error: { code: 'PREVIOUS_UNRESOLVED' } })
+    expect(f.relay).toHaveBeenCalledTimes(2)
+  })
+
   it('says nothing was charged only when the request never left', async () => {
     const fixture = await canvasServiceFixture()
     const { service, host, events } = fixture.open()

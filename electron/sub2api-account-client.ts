@@ -5,7 +5,7 @@ import {
 import { activeProviderIds, sub2ApiManagedCliKeyProfiles, type ProviderId } from './catalog'
 import { summarizeKeySecret } from './key-secret-summary'
 import { parseSub2ApiAnnouncements, type Sub2ApiAnnouncement } from './sub2api-announcements'
-import { isJsonContentType, isServiceUnavailableResponse } from './network-failure'
+import { isJsonContentType, isNetworkAuthenticationFailure, isNetworkAuthenticationResponse, isProxyAuthFailure, isServiceUnavailableResponse, networkAuthenticationMessage, proxyAuthRequiredStatus } from './network-failure'
 import { readBoundedResponseBytes } from './bounded-response'
 import { checkSub2ApiTransfer, sub2ApiBillingPlans } from './sub2api-billing-check'
 
@@ -22,6 +22,13 @@ export interface Sub2ApiAccountClientOptions {
 /** The response crosses account identity boundaries, or rotated credentials cannot be verified. */
 export class Sub2ApiIdentityError extends RealmAccountError {
   constructor() { super('PROTOCOL') }
+}
+
+export class Sub2ApiLoginNetworkError extends RealmAccountError {
+  constructor(code: 'NETWORK' | 'PROTOCOL', readonly reason: 'proxy' | 'intercepted') {
+    super(code)
+    this.message = networkAuthenticationMessage
+  }
 }
 
 class Sub2ApiAnnouncementSizeError extends RealmAccountError {
@@ -360,13 +367,16 @@ function keyIpRules(value: Record<string, unknown>): Sub2ApiKeyIpRules {
  */
 export function createSub2ApiAccountClient(options: Sub2ApiAccountClientOptions): Sub2ApiAccountClient {
   const origin = accountRealms['api-account'].origin
+  // 登录拿到的候选会话还要读一次资料才能生效。只认同一次操作的原对象，
+  // 不按账号猜，也不把正在登录的标记写进存档或留住已放弃的候选。
+  const loginProfiles = new WeakMap<RealmSavedAccount, AbortSignal>()
   const timeoutMs = options.timeoutMs ?? 10000
   const maxBytes = options.maxResponseBytes ?? 512 * 1024
   const now = options.now ?? Date.now
   if (typeof options.fetchImpl !== 'function' || !Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 120000
     || !Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > 4 * 1024 * 1024) throw new RealmAccountError('INVALID')
 
-  async function request(route: string, method: 'GET' | 'POST' | 'PUT' | 'DELETE', body: unknown, token: string | null, signal: AbortSignal, responseLimit = maxBytes): Promise<unknown> {
+  async function request(route: string, method: 'GET' | 'POST' | 'PUT' | 'DELETE', body: unknown, token: string | null, signal: AbortSignal, responseLimit = maxBytes, login = route === '/auth/login'): Promise<unknown> {
     if (signal.aborted) throw new RealmAccountError('ABORTED')
     const url = new URL(`/api/v1${route}`, origin)
     if (url.origin !== origin || url.username || url.password || url.hash) throw new RealmAccountError('INVALID')
@@ -401,15 +411,26 @@ export function createSub2ApiAccountClient(options: Sub2ApiAccountClientOptions)
           void response.body?.cancel().catch(() => undefined)
           throw new RealmAccountError(stopCode ?? 'ABORTED')
         }
+        if (login && (response.redirected || response.type === 'opaqueredirect'
+          || (response.status >= 300 && response.status < 400 && isNetworkAuthenticationResponse(response.status)))) {
+          throw new Sub2ApiLoginNetworkError('PROTOCOL', 'intercepted')
+        }
         if (response.redirected || (response.status >= 300 && response.status < 400)
           || (response.url && new URL(response.url).href !== url.href)) protocol()
-        if (response.status === 401) throw new RealmAccountError('UNAUTHORIZED')
+        if (login && response.status === proxyAuthRequiredStatus) throw new Sub2ApiLoginNetworkError('NETWORK', 'proxy')
+        const contentType = response.headers.get('content-type')
         // 维护、网关错误、防护层验证页：服务那一侧的事，不能说成请求失败让用户去重试密码。
-        if (!response.ok) {
-          throw new RealmAccountError(isServiceUnavailableResponse({ status: response.status,
-            json: isJsonContentType(response.headers.get('content-type')), headers: response.headers }) ? 'UNAVAILABLE' : 'NETWORK')
+        if (!response.ok && isServiceUnavailableResponse({ status: response.status,
+          json: isJsonContentType(contentType), headers: response.headers })) throw new RealmAccountError('UNAVAILABLE')
+        const validType = /^application\/json(?:\s*;|$)/i.test(contentType ?? '')
+        const rejection = response.status === 401 ? 'UNAUTHORIZED' : !response.ok ? 'NETWORK'
+          : !validType || !response.body ? 'PROTOCOL' : null
+        // 门户可能既不标 HTML，也可能自称 JSON。只有登录时多看一眼正文，仍按原来的体积和时间上限读取。
+        const inspectLogin = login && (response.ok || response.status === 401 || response.status === 403)
+        if (inspectLogin && isNetworkAuthenticationResponse(response.status, contentType)) {
+          throw new Sub2ApiLoginNetworkError(response.ok ? 'PROTOCOL' : 'NETWORK', 'intercepted')
         }
-        if (!/^application\/json(?:\s*;|$)/i.test(response.headers.get('content-type') ?? '') || !response.body) protocol()
+        if (rejection && (!inspectLogin || !response.body)) throw new RealmAccountError(rejection)
         const declaredLength = response.headers.get('content-length')
         if (declaredLength !== null && !/^\d+$/.test(declaredLength)) protocol()
         let chunkCount = 0
@@ -423,6 +444,10 @@ export function createSub2ApiAccountClient(options: Sub2ApiAccountClientOptions)
             },
           },
         })
+        if (inspectLogin && isNetworkAuthenticationResponse(response.status, contentType, bytes.toString('utf8', 0, 2048))) {
+          throw new Sub2ApiLoginNetworkError(response.ok ? 'PROTOCOL' : 'NETWORK', 'intercepted')
+        }
+        if (rejection) throw new RealmAccountError(rejection)
         let payload: unknown
         try { payload = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)) } catch { protocol() }
         if (!isRealmRecord(payload) || payload.code !== 0 || !Object.hasOwn(payload, 'data')) protocol()
@@ -431,6 +456,9 @@ export function createSub2ApiAccountClient(options: Sub2ApiAccountClientOptions)
       return await Promise.race([load, stopped])
     } catch (error) {
       if (stopCode) throw new RealmAccountError(stopCode)
+      if (login && !(error instanceof RealmAccountError) && isNetworkAuthenticationFailure(error)) {
+        throw new Sub2ApiLoginNetworkError('NETWORK', isProxyAuthFailure(error) ? 'proxy' : 'intercepted')
+      }
       throw error instanceof RealmAccountError ? error : new RealmAccountError('NETWORK', error)
     } finally {
       clearTimeout(timer)
@@ -512,8 +540,10 @@ export function createSub2ApiAccountClient(options: Sub2ApiAccountClientOptions)
       if (!isRealmRecord(data)) protocol()
       if (data.requires_2fa === true) throw new RealmAccountError('TWO_FACTOR_REQUIRED')
       const user = parseUser(data.user)
-      return parseRealmSavedAccount({ version: 2, realmId: 'api-account', origin,
+      const candidate = parseRealmSavedAccount({ version: 2, realmId: 'api-account', origin,
         userId: user.userId, username: user.username, credential: tokens(data) })
+      loginProfiles.set(candidate, signal)
+      return candidate
     },
     restore: async (saved: RealmSavedAccount, signal: AbortSignal, onRotation?: (saved: RealmSavedAccount) => void | Promise<void>) => {
       const original = apiSession(saved)
@@ -622,7 +652,9 @@ export function createSub2ApiAccountClient(options: Sub2ApiAccountClientOptions)
     },
     getProfile: async (saved: RealmSavedAccount, signal: AbortSignal) => {
       const session = apiSession(saved)
-      const profile = parseProfile(await request('/user/profile', 'GET', undefined, session.credential.accessToken, signal))
+      const login = loginProfiles.get(saved) === signal
+      loginProfiles.delete(saved)
+      const profile = parseProfile(await request('/user/profile', 'GET', undefined, session.credential.accessToken, signal, maxBytes, login))
       if (profile.userId !== session.userId) throw new Sub2ApiIdentityError()
       return profile
     },

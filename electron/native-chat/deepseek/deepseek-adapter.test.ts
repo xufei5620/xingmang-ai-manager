@@ -4,6 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import fc from 'fast-check'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { networkAuthenticationMessage } from '../../network-failure'
 import { assertNoReparseComponents } from '../../safe-local-data'
 import type {
   CodexhostApprovalDecisionInput,
@@ -706,16 +707,27 @@ describe('DeepSeek native chat adapter (CodexhostHost bridge)', () => {
 
   it.each([
     ['empty', '', false, 'turn-failed'],
+    ['portal', '', false, 'turn-failed'],
+    ['split portal', '', false, 'turn-failed'],
     ['whitespace', '  ', false, 'turn-failed'],
     ['earlier step', '', true, 'turn-failed'],
     ['answered', '已有回答', true, 'turn-completed'],
-  ] as const)('checks a DeepSeek success after a refusal with %s output', async (_, delta, earlierStep, expected) => {
+  ] as const)('checks a DeepSeek success after a refusal with %s output', async (sample, delta, earlierStep, expected) => {
     const fetchImpl = vi.fn<typeof fetch>()
     if (earlierStep) fetchImpl.mockResolvedValueOnce(Response.json({
       choices: [{ message: { content: null, tool_calls: [{ id: 'first', type: 'function', function: { name: 'read', arguments: '{}' } }] } }],
     }))
     const refusal = JSON.stringify({ error: { type: 'billing_error', message: 'insufficient balance' } })
-    fetchImpl.mockResolvedValueOnce(earlierStep
+    fetchImpl.mockResolvedValueOnce(sample === 'split portal'
+      ? new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+          for (const part of ['  ', '<ht', 'ml>private-portal</html>']) controller.enqueue(Buffer.from(part))
+          controller.close()
+        },
+      }))
+      : sample === 'portal'
+      ? new Response('<html>private-portal</html>', { status: 403, headers: { 'content-type': 'text/html' } })
+      : earlierStep
       ? new Response(': ping\n\n: ping\n\n' + refusal, { headers: { 'content-type': 'text/event-stream' } })
       : Response.json({ error: { code: 'insufficient_user_quota', message: '用户额度不足, 剩余额度: 0' } }, { status: 403 }))
     const mock = createMockCodexhostHost({
@@ -751,8 +763,11 @@ describe('DeepSeek native chat adapter (CodexhostHost bridge)', () => {
     await guard.sendMessage({ requestId: 'empty', nativeSessionId: opened.data.nativeSessionId, text: 'hi', permissionMode: 'ask' })
     const terminal = () => events.filter(event => event.type === 'turn-failed' || event.type === 'turn-completed')
     await vi.waitFor(() => expect(terminal()).toHaveLength(1))
-    expect(terminal()).toMatchObject([expected === 'turn-failed'
-      ? { type: expected, error: { code: 'INSUFFICIENT_BALANCE', actionHint: 'topup' } } : { type: expected }])
+    const failure = sample === 'portal' || sample === 'split portal'
+      ? { code: 'NETWORK_ERROR', customerMessage: networkAuthenticationMessage }
+      : { code: 'INSUFFICIENT_BALANCE', actionHint: 'topup' }
+    expect(terminal()).toMatchObject([expected === 'turn-failed' ? { type: expected, error: failure } : { type: expected }])
+    expect(JSON.stringify(events)).not.toContain('private-portal')
     expect(mock.calls.sends).toHaveLength(1)
     expect(fetchImpl).toHaveBeenCalledTimes(earlierStep ? 2 : 1)
   })

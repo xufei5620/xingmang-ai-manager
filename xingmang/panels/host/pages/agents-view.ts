@@ -37,7 +37,7 @@ export function findAgentToolId(chatProviderId: string): AgentToolId | undefined
 }
 
 /** 认得出原因的，标题、说明、按钮都用首页那一份。 */
-function toFailure({ reason, actionHint, networkTimeout, diskSpace, task, installed, shortLabel, title, detail }: AgentToolFailure, platform: DesktopPlatform, credited: boolean): AgentFailure {
+function toFailure({ reason, actionHint, networkTimeout, downloadIssue, diskSpace, task, installed, shortLabel, title, detail }: AgentToolFailure, platform: DesktopPlatform, credited: boolean): AgentFailure {
   const kept = installed ? { installed } : {}
   if (actionHint) {
     const copy = installAccountAction(actionHint, credited)
@@ -48,12 +48,13 @@ function toFailure({ reason, actionHint, networkTimeout, diskSpace, task, instal
   const copy = reason === 'needs-restart'
     ? describeInstall({ status: 'restart' }, '', platform)
     : describeFailure(reason === 'administrator-required' ? 'administrator' : installFailures[reason], {
-      platform, networkTimeout, disk: diskSpace && toInstallDisk(diskSpace), verb: task === 'update' ? '更新' : '安装',
+      platform, networkTimeout, downloadIssue, disk: diskSpace && toInstallDisk(diskSpace), verb: task === 'update' ? '更新' : '安装',
     })
   return {
     kind: 'failed', shortLabel: copy.title, title: copy.title, detail: copy.detail ?? detail,
     retryLabel: copy.actions.find(({ id }) => id === 'install')?.label,
     restartLabel: copy.actions.find(({ id }) => id === 'restart')?.label,
+    ...(copy.downloadIssue ? { downloadIssue: copy.downloadIssue } : {}),
     ...kept,
   }
 }

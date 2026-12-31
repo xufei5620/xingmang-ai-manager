@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 
 /** 正式入口用的假主程序：首页和「AI 智能体」两页问的是同一台电脑。装没装、装到哪由用例说了算。不联网。 */
-async function installFakeHost({ platform, payments }) {
+async function installFakeHost({ platform, payments, diagnostics }) {
   const ok = (data) => ({ ok: true, data })
   const quiet = () => () => undefined
   /** 没写的方法一律回“不支持”。 */
@@ -186,6 +186,12 @@ async function installFakeHost({ platform, payments }) {
     settings: service({ subscribe: quiet }), updates: service({ subscribe: quiet }),
   }
   if (payments) domains.payments = service({ subscribe: quiet, getCurrent: async () => ok(null) })
+  if (diagnostics) domains.diagnostics = service({
+    subscribe: quiet,
+    getSupportContact: async () => ok({ accountLines: [] }),
+    getServiceStatus: async () => ok({ maintenance: false }),
+    getCheckState: async () => ok({ revision: 1, run: { status: 'idle' }, issues: [], fixed: [], optional: [], healthy: [] }),
+  })
   window.xingmangUi = {
     window: service({
       subscribe: quiet, openLink: record('openLink'), getState: async () => ok({ platform, maximized: false, theme: 'light', themeChoice: 'auto' }),
@@ -226,13 +232,13 @@ async function installFakeHost({ platform, payments }) {
 
 export default function register({ check, open, visit }) {
   /** 用正式入口另开一页，用完关掉。设了 XINGMANG_SHOT_DIR 时顺手截一张，给人看改前改后。 */
-  async function withHost(shared, run, platform = 'windows', payments = false) {
+  async function withHost(shared, run, platform = 'windows', payments = false, diagnostics = false) {
     await open('首页')
     const page = await shared.context().browser().newPage({ viewport: { width: 1200, height: 760 } })
     try {
       const origin = new URL(shared.url()).origin
       await page.route('**/*', (route) => new URL(route.request().url()).origin === origin ? route.continue() : route.abort())
-      await page.addInitScript(installFakeHost, { platform, payments })
+      await page.addInitScript(installFakeHost, { platform, payments, diagnostics })
       await visit(page, '/xingmang/panels/host/index.html', '.xm-sidebar')
       await page.getByRole('button', { name: '切换 AI，当前：DeepSeek' }).waitFor()
       await run(page)
@@ -1008,6 +1014,41 @@ export default function register({ check, open, visit }) {
       assert.deepEqual(await calls(page), [['install', { providerId: 'codex' }]])
       assert.equal(await box.inputValue(), '帮我整理订单')
     }))
+  }
+
+  for (const from of ['home', 'agents']) {
+    check(`download help on ${from} opens diagnosis without restarting installation`, (shared) => withHost(shared, async (page) => {
+      await page.setViewportSize({ width: 960, height: 560 })
+      const home = from === 'home'
+      if (!home) await page.getByRole('button', { name: 'AI 智能体' }).first().click()
+      const help = home ? page.locator('.first-run-bar') : page.getByRole('dialog', { name: 'DeepSeek' })
+      for (const [issue, reason, title] of [
+        ['proxy-auth', 'network', '代理需要认证'],
+        ['network-login', 'network', '可能需要上网认证'],
+        ['content-mismatch', 'integrity-or-trust', '下载内容不符'],
+      ]) {
+        await page.evaluate(({ home, issue, reason }) => {
+          if (home) {
+            window.world.missing('dsh')
+            window.world.showInstall('dsh', 'failed', { failureKind: reason, retryable: true, downloadIssue: issue })
+          } else {
+            return window.world.showAgent('deepseek', { kind: 'failed', task: 'install', reason, downloadIssue: issue, shortLabel: '', title: '', detail: '' })
+          }
+        }, { home, issue, reason })
+        if (!home) await page.getByRole('article', { name: 'DeepSeek', exact: true }).getByText(title).click()
+        await help.getByText(title, { exact: true }).waitFor()
+        await help.getByRole('button', { name: '查看步骤' }).click()
+        assert.equal(await help.locator('.install-download-steps [role="listitem"]').count(), 3)
+        assert.equal(await help.evaluate(el => el.scrollWidth <= el.clientWidth + 1), true)
+        if (issue !== 'content-mismatch') {
+          await help.getByRole('button', { name: '收起步骤' }).click()
+          if (!home) await page.keyboard.press('Escape')
+        }
+      }
+      await help.getByRole('button', { name: '检测网络' }).click()
+      await page.locator('.diagnosis-page').waitFor()
+      assert.deepEqual(await calls(page), [])
+    }, 'windows', false, true))
   }
 
   check('an install that broke off with the network is unfinished on the home page as well, which leads to its card', (shared) => withHost(shared, async (page) => {

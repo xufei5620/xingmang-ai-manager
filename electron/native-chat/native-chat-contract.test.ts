@@ -1179,6 +1179,7 @@ describe('electron/native-chat shared contract, guard, and fake adapter', () => 
     expect(mapToChatErrorCode(401)).toBe('UNAUTHENTICATED')
     expect(mapToChatErrorCode(402)).toBe('MODEL_TEMPORARILY_UNAVAILABLE')
     expect(mapToChatErrorCode(403)).toBe('BACKEND_GUARD_BLOCKED')
+    expect(mapToChatErrorCode(407)).toBe('NETWORK_ERROR')
     expect(mapToChatErrorCode(503)).toBe('NETWORK_ERROR')
 
     const appServerNormalized = mapErrorToNativeChatError({

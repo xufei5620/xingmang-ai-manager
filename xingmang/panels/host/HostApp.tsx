@@ -653,6 +653,7 @@ export function HostApp(props: HostAppProps) {
     notify,
     onOpenConversation: openConversation,
     onOpenPending: () => openConversation(pendingMessageId),
+    onCheckNetwork: workingFeatures.has('help') ? () => requestPage.current('help', () => diagnosisRequest.ask(true), 'notification') : undefined,
     onLeavePending: () => { if (showingPending) openPage('home', 'sidebar') },
   })
   const pendingSend = firstRun?.snapshot.pendingSend
@@ -1015,6 +1016,7 @@ export function HostApp(props: HostAppProps) {
           onNewConversation={() => void continueInNew(conversationId, columnToolId)}
           onRecharge={() => openPage('recharge', 'page')}
           onOpenDisabledKeys={() => openSection('api-keys', { kind: 'show-disabled-keys' })}
+          onOpenNetworkSettings={settingsPages.some(page => page.section === 'network' && !page.failed) ? () => openSection('network') : undefined}
           // 过期时“登录已过期”的卡片已经在上面了；软件还没发现过期的，请客户自己退出再登。
           onSignIn={() => hostState.phase !== 'expired' && notify('请在账号菜单中退出登录，然后重新登录')}
           onOpenAgents={() => openPage('agents', 'page')}

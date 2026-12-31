@@ -7,6 +7,7 @@ import {
   readBoundedResponseText,
 } from '../../bounded-response'
 import { redactDiagnosticText } from '../../diagnostics-redaction'
+import { isNetworkAuthenticationFailure, isNetworkAuthenticationResponse, networkAuthenticationMessage } from '../../network-failure'
 import { redactSecretShapes } from '../../redaction-patterns'
 import { extractRelayErrorDetail } from '../../relay-quota-failure'
 import {
@@ -787,6 +788,16 @@ export async function startClaudeLoopbackGateway(
       }
     }
 
+    // Do not give the tool a proxy challenge or an untrusted page to interpret as a reply.
+    const rejectNetworkAuthentication = (statusCode: number) => {
+      recordFailureOnce({
+        code: 'NETWORK_ERROR', statusCode, message: networkAuthenticationMessage, detail: networkAuthenticationMessage, retryable: false,
+      })
+      if (res.headersSent || res.writableEnded || res.destroyed) return
+      res.setHeader('x-should-retry', 'false')
+      sendJsonError(res, statusCode, 'api_error', networkAuthenticationMessage, 'NETWORK_ERROR')
+    }
+
     const parentController = new AbortController()
     let gateAborted = false
     const onTurnGateAbort = () => {
@@ -997,6 +1008,10 @@ export async function startClaudeLoopbackGateway(
         if (timeout.signal.aborted || closed) {
           return
         }
+        if (isNetworkAuthenticationFailure(err)) {
+          rejectNetworkAuthentication(502)
+          return
+        }
         const rawMessage = err instanceof Error ? err.message : String(err)
         const safeMessage = redactClaudeDiagnosticString(rawMessage, [
           resolvedCredentials.apiKey,
@@ -1014,7 +1029,14 @@ export async function startClaudeLoopbackGateway(
         return
       }
 
-      if (upstreamResponse.status >= 300 && upstreamResponse.status < 400) {
+      const redirect = upstreamResponse.status >= 300 && upstreamResponse.status < 400
+      const contentType = upstreamResponse.headers.get('content-type') ?? 'application/json; charset=utf-8'
+      if (upstreamResponse.type === 'opaqueredirect' || isNetworkAuthenticationResponse(upstreamResponse.status, contentType)) {
+        discardResponseBody(upstreamResponse.body)
+        rejectNetworkAuthentication(redirect || upstreamResponse.type === 'opaqueredirect' ? 502 : 403)
+        return
+      }
+      if (redirect) {
         discardResponseBody(upstreamResponse.body)
         const failure: ClaudeObservedFailure = {
           code: 'NETWORK_ERROR',
@@ -1056,6 +1078,10 @@ export async function startClaudeLoopbackGateway(
           errorText = readErr instanceof Error ? readErr.message : ''
         }
 
+        if (isNetworkAuthenticationResponse(upstreamResponse.status, contentType, errorText)) {
+          rejectNetworkAuthentication(403)
+          return
+        }
         let parsedErrorJson: unknown
         try {
           parsedErrorJson = errorText ? JSON.parse(errorText) : undefined
@@ -1093,7 +1119,6 @@ export async function startClaudeLoopbackGateway(
         return
       }
 
-      const contentType = upstreamResponse.headers.get('content-type') ?? 'application/json; charset=utf-8'
       const isEventStream = contentType.toLowerCase().includes('text/event-stream')
 
       if (isEventStream) {
@@ -1295,6 +1320,10 @@ export async function startClaudeLoopbackGateway(
         return
       }
 
+      if (isNetworkAuthenticationResponse(upstreamResponse.status, contentType, responseText)) {
+        rejectNetworkAuthentication(403)
+        return
+      }
       if (sanitizedPath.pathname === '/v1/messages' && responseText) {
         try {
           const parsedJson = JSON.parse(responseText) as unknown

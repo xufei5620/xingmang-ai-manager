@@ -1,4 +1,5 @@
 // @renderer-importable: bundled into the renderer, so no Node or Electron here or in what it value-imports (I6).
+import { networkAuthenticationMessage } from './network-failure'
 
 /**
  * 一段视频交给服务端以后没拿到任务号时，客户看到的那句话。
@@ -9,13 +10,14 @@
  * 另外说清可能多扣一次（#1406 P1-1、#1489 N2）。所以这个模块两边都用，不许引 Node。
  */
 export const aiVideoUnconfirmedSubmissionMessage = '视频提交结果不明确，服务端可能已创建任务，请勿立即重复提交'
+export const aiVideoInterceptedSubmissionMessage = networkAuthenticationMessage + aiVideoUnconfirmedSubmissionMessage
 
 /** 服务端已经回了任务号、本机的恢复记录却没写进去时那句话的开头：钱扣了，片段同样接不回来。 */
 export const aiVideoTaskRecordLostPrefix = '视频任务已创建但本地恢复记录保存失败'
 
 /** 这句报错说的是「可能已经扣了钱、片段接不回来」，再提交一次可能多扣一次。 */
 export function isAiVideoUnconfirmedSubmission(message: string): boolean {
-  return message === aiVideoUnconfirmedSubmissionMessage || message.startsWith(aiVideoTaskRecordLostPrefix)
+  return message === aiVideoUnconfirmedSubmissionMessage || message === aiVideoInterceptedSubmissionMessage || message.startsWith(aiVideoTaskRecordLostPrefix)
 }
 
 /**

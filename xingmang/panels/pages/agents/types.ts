@@ -1,4 +1,5 @@
 import type { AgentsSnapshot } from '../../../core/agents-contract'
+import type { InstallDownloadIssue } from '../../../core/first-run-contract'
 import type { DesktopPlatform } from '../../app/types'
 import type { ProviderLogoName } from '../../ui/ProviderLogo'
 
@@ -22,6 +23,7 @@ export interface AgentProgress {
 
 export interface AgentFailure {
   kind: 'failed'
+  downloadIssue?: InstallDownloadIssue
   /** 卡片上那几个字，例如“C 盘空间不足”。 */
   shortLabel: string
   title: string
@@ -154,4 +156,5 @@ export interface AgentsPageProps {
   onOpenLocation(id: string): void
   onShowBackups(id: string): void
   onSupport(id: string): void
+  onCheckNetwork?(): void
 }
