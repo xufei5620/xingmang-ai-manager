@@ -1,6 +1,6 @@
 import { installMinimumFreeBytes, type DiskSpaceReading } from '../disk-space'
 import type { InstallAccountGateError } from '../install-account-gate'
-import { classifyInstallDownloadIssue, installDownloadMessages } from '../install-download-issue'
+import { classifyInstallDownloadIssue, InstallDownloadError, installDownloadMessages } from '../install-download-issue'
 import { classifyNetworkFailure, networkFailureMessages, officialRegistryUnreachableMarker, proxyAuthRequiredStatus } from '../network-failure'
 import { npmFailureReasonFor } from '../npm-failure-reasons'
 import type { FirstRunDiskSpace, FirstRunInstallFailureKind, InstallDownloadIssue } from '../ui-bridge/core/first-run-contract'
@@ -45,7 +45,7 @@ export const administratorRequiredMessage = '此 Windows 账号没有管理员�
 const maxCauseDepth = 5
 
 /** 同一层的命令错误常把具体原因放在 stderr。不同层分开读，免得旧下载源的错误码盖过最后的结论。 */
-function* failureTexts(error: unknown): Iterable<string> {
+function* failureSignals(error: unknown): Iterable<string | { downloadIssue: InstallDownloadIssue }> {
   let current = error
   for (let depth = 0; depth < maxCauseDepth && current !== null && current !== undefined; depth += 1) {
     if (typeof current === 'string') {
@@ -53,6 +53,10 @@ function* failureTexts(error: unknown): Iterable<string> {
       break
     }
     if (typeof current !== 'object') break
+    if (current instanceof InstallDownloadError && current.downloadIssue) {
+      yield { downloadIssue: current.downloadIssue }
+      break
+    }
     const record = current as { message?: unknown; code?: unknown; errno?: unknown; stderr?: unknown; cause?: unknown; status?: unknown; statusCode?: unknown }
     const parts: string[] = []
     if ((record.status ?? record.statusCode) === proxyAuthRequiredStatus) parts.push('HTTP 407')
@@ -71,7 +75,8 @@ function* failureTexts(error: unknown): Iterable<string> {
  */
 export function classifyInstallFailure(error: unknown): FirstRunInstallFailure {
   let fetchFailed = false
-  for (const text of failureTexts(error)) {
+  for (const text of failureSignals(error)) {
+    if (typeof text !== 'string') return describeDownloadIssue(text.downloadIssue)
     // fetch 的这一层只有笼统的失败，具体的证书错误由 cause 带回来。
     if (/^fetch failed$/i.test(text.trim())) {
       fetchFailed = true
@@ -81,6 +86,11 @@ export function classifyInstallFailure(error: unknown): FirstRunInstallFailure {
     if (failure.restart || failure.kind !== 'unknown' || failure.message) return failure
   }
   return { restart: false, kind: fetchFailed || classifyNetworkFailure(error) ? 'network' : 'unknown' }
+}
+
+function describeDownloadIssue(downloadIssue: InstallDownloadIssue): FirstRunInstallFailure {
+  const kind = downloadIssue === 'content-mismatch' ? 'integrity-or-trust' : 'network'
+  return { restart: false, kind, downloadIssue, message: installDownloadMessages[downloadIssue] }
 }
 
 function classifyFailureText(text: string): FirstRunInstallFailure {
@@ -123,10 +133,7 @@ function classifyFailureText(text: string): FirstRunInstallFailure {
     return { restart: false, kind: 'unknown', message: '下载时安全证书未通过校验，已停止安装。请更换网络后重试，或联系网络管理员。' }
   }
   const downloadIssue = classifyInstallDownloadIssue(text, connection)
-  if (downloadIssue) {
-    const kind = downloadIssue === 'content-mismatch' ? 'integrity-or-trust' : 'network'
-    return { restart: false, kind, downloadIssue, message: installDownloadMessages[downloadIssue] }
-  }
+  if (downloadIssue) return describeDownloadIssue(downloadIssue)
   // 连不上官方源时还没核对安装清单，不能凭这句里的“安装清单”判定文件损坏。
   if (text.includes(officialRegistryUnreachableMarker)) return { restart: false, kind: 'network' }
   if (/\bEINTEGRITY\b|校验失败|未通过校验|安装清单|安装信息不符|数字签名|SHA-256/.test(text)) {

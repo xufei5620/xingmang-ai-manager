@@ -7,6 +7,7 @@ import { hurryNotices } from './notices.mjs'
 function installFakeBridge() {
   if (!window.location.pathname.includes('/panels/host/')) return
   const setup = JSON.parse(window.name || '{}')
+  const networkSignIn = '当前网络需要先登录认证，或请求被网络拦截。请先在浏览器中完成上网认证，或检查「网络设置」。'
   const ok = (data) => ({ ok: true, data })
   const fail = (code, customerMessage) => ({ ok: false, error: { code, customerMessage, retryable: false } })
   const calls = []
@@ -162,7 +163,18 @@ function installFakeBridge() {
       subscribe: listen('account'),
     },
     chat: {
-      listProviders: async () => fail('UNSUPPORTED', '没有'),
+      ...(setup.modelSignIn || setup.firstSendSignIn ? {
+        listProviders: async () => {
+          const { createFakeCatalog, createFakeProvider } = await import('/xingmang/panels/host/fake-bridge.ts')
+          return ok(createFakeCatalog([createFakeProvider('dsh', {
+            displayName: 'DeepSeek',
+            ...(setup.modelSignIn ? { availability: 'unavailable', models: [], unavailableReason: networkSignIn } : {}),
+          })]))
+        },
+        getDefaults: async () => ok({ modelId: 'dsh-large', permissionMode: 'ask', interactionMode: 'default', reasoningEffort: 'medium', missingNotices: [] }),
+        createConversation: record('createConversation', async () => fail('NETWORK_ERROR', networkSignIn)),
+        sendMessage: record('sendMessage', async () => fail('UNSUPPORTED', '没有')),
+      } : { listProviders: async () => fail('UNSUPPORTED', '没有') }),
       getToolColumnPreferences: async () => fail('UNSUPPORTED', '没有'),
       listDrafts: async () => ok({ owner: { siteId: 'xm', userId: 7 }, maxTextLength: 100000, drafts: setup.drafts ?? [] }),
       saveDraft: async () => ok({ kept: true }),
@@ -172,7 +184,7 @@ function installFakeBridge() {
       getConversation: record('getConversation', async ({ conversationId }) => {
         const { createFakeConversation, createFakeMessage } = await import('/xingmang/panels/host/fake-bridge.ts')
         if (setup.networkAuthentication) {
-          const customerMessage = '当前网络需要先登录认证，或请求被网络拦截。请先在浏览器中完成上网认证，或检查「网络设置」。'
+          const customerMessage = networkSignIn
           const failure = { code: 'NETWORK_ERROR', customerMessage, retryable: true }
           return ok(createFakeConversation(conversationId, { messages: [
             createFakeMessage('question', 'turn', 'user', '整理一下这份笔记'),
@@ -937,6 +949,29 @@ export default function register({ check, open, visit }) {
     await page.getByText('通知里的回复', { exact: true }).waitFor()
     assert.deepEqual(await called(page, 'getConversation'), [[{ conversationId: 'finished' }]])
     assert.equal((await called(page, 'takeRequested')).length, 2)
+  }
+
+  for (const step of ['modelSignIn', 'firstSendSignIn']) {
+    check(`home opens network settings without sending or losing the draft after ${step}`, async (page) => {
+      await openHost(page, { [step]: true })
+      const input = page.getByRole('textbox', { name: '向 DeepSeek 描述你的任务' })
+      await input.fill('保留这段话')
+      const firstSend = step === 'firstSendSignIn'
+      if (firstSend) await input.press('Enter')
+      const notice = page.locator(firstSend ? '.xm-toast' : '.composer-notice.blocked')
+      await notice.waitFor()
+      assert.match(await notice.innerText(), /当前网络需要先登录认证，或请求被网络拦截/)
+      if (!firstSend) assert.equal(await notice.getByRole('button', { name: '重新读取' }).count(), 1)
+      const button = notice.getByRole('button', { name: '网络设置' })
+      assert.equal(await button.count(), 1)
+      await button.click()
+      await settings(page).getByRole('heading', { name: '网络设置' }).waitFor()
+      await page.keyboard.press('Escape')
+      await settings(page).waitFor({ state: 'detached' })
+      assert.equal(await input.inputValue(), '保留这段话')
+      assert.equal((await called(page, 'createConversation')).length, firstSend ? 1 : 0)
+      assert.deepEqual(await called(page, 'sendMessage'), [])
+    })
   }
 
   check('a network authentication notice opens network settings without resending the conversation', async (page) => {

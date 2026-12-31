@@ -18,6 +18,7 @@ export interface ComposerActions extends AddMenuActions {
   onSelectionChange(change: Partial<ComposerSelection>): void
   onSend(): void
   onReloadModels?(): Promise<void>
+  onOpenNetworkSettings?(): void
   onRemoveAttachment(id: string): void
   /** 粘贴的是图片或文件。内容由主程序去剪贴板取；还不能加附件时不给。 */
   onPasteFiles?(): void
@@ -86,7 +87,7 @@ function Listening({ elapsedSeconds, onFinish }: { elapsedSeconds: number; onFin
   )
 }
 
-export function ComposerNotice({ notice, blocked, onReloadModels }: Pick<ComposerActions, 'onReloadModels'> & { notice: string; blocked: boolean }) {
+export function ComposerNotice({ notice, blocked, onReloadModels, onOpenNetworkSettings }: Pick<ComposerActions, 'onReloadModels' | 'onOpenNetworkSettings'> & { notice: string; blocked: boolean }) {
   const [reading, setReading] = useState(false)
   async function reload() {
     if (!onReloadModels || reading) return
@@ -100,6 +101,7 @@ export function ComposerNotice({ notice, blocked, onReloadModels }: Pick<Compose
   return (
     <div className={classNames('composer-notice', blocked && 'blocked')} role="status">
       <Icon name="info" size={15} /><span>{notice}</span>
+      {onOpenNetworkSettings && <Button variant="quiet" small onClick={onOpenNetworkSettings}>网络设置</Button>}
       {onReloadModels && <Button variant="quiet" small disabled={reading} onClick={() => void reload()}>{reading ? '正在读取' : '重新读取'}</Button>}
     </div>
   )
@@ -193,7 +195,7 @@ export function Composer(props: ComposerProps) {
         />
       </div>
       <MissingNotice missing={props.missing} />
-      {notice && <ComposerNotice notice={notice} blocked={shownBlock !== undefined} onReloadModels={props.onReloadModels} />}
+      {notice && <ComposerNotice notice={notice} blocked={shownBlock !== undefined} onReloadModels={props.onReloadModels} onOpenNetworkSettings={props.onOpenNetworkSettings} />}
       <div className="composer-toolbar">
         {hasAddMenuEntries({ openFeatures, onUpload, onFolderChange, planModeLabel: provider?.planModeLabel }) && <button {...trigger('add')} className="composer-add" aria-label="添加内容"><Icon name="plus" size={20} /></button>}
         {provider && provider.permissions.length > 0 && (

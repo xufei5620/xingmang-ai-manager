@@ -2,9 +2,13 @@ import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { describeInstallFailure } from './agents/install-progress'
 import { CommandRunnerError, type CommandResult } from './command-runner'
+import { classifyInstallFailure } from './first-run/install-failure'
+import { installDownloadMessages } from './install-download-issue'
 import { darwinCommandPathCandidates } from './macos-platform'
+import * as managedPaths from './managed-cli-paths'
 import { managedNodeRuntimeBinDirectory, managedNodeRuntimeRoot } from './managed-cli-paths'
 import { linuxNodeRuntimeVersion } from './linux-node-runtime'
 import {
@@ -95,6 +99,7 @@ function temporaryHome(): string {
 }
 
 afterEach(() => {
+  vi.restoreAllMocks()
   for (const directory of temporaryDirectories.splice(0)) fs.rmSync(directory, { recursive: true, force: true })
 })
 
@@ -144,6 +149,66 @@ describe('macOS managed Node.js runtime', () => {
       { stage: 'network', detail: '国内镜像：fetch failed' },
       { stage: 'verify', detail: 'Node.js 官方源：签名不对' },
     ])).toMatch(/^Node\.js 准备失败/)
+  })
+
+  it.each([
+    ['proxy-auth', 407, 407, 'text/html', false],
+    ['network-login', 401, 401, 'text/html; charset=utf-8', false],
+    ['network-login', 403, 403, 'application/xhtml+xml', false],
+    ['network-login', 200, 200, 'text/html', true],
+    ['network-login', 200, 200, 'text/html', false],
+    ['content-mismatch', 200, 200, 'application/octet-stream', true],
+    ['content-mismatch', 200, 200, 'application/octet-stream', false],
+    [undefined, 401, 401, 'application/json', false],
+    [undefined, 403, 403, 'application/json', false],
+    [undefined, 407, 503, 'text/html', false],
+    ['network-login', 407, 403, 'text/html', false],
+  ] as const)('keeps the Mac archive diagnosis %s after HTTP %i and %i (%#)', async (issue, first, last, type, declared) => {
+    const home = temporaryHome()
+    // Windows 的临时目录有盘符，不能作为 POSIX 的 HOME，只替换这两处目录解析。
+    if (process.platform === 'win32') {
+      vi.spyOn(managedPaths, 'managedProductRoot').mockReturnValue(home)
+      vi.spyOn(managedPaths, 'managedNodeRuntimeRoot').mockReturnValue(path.posix.join(home, 'Runtime', 'node'))
+    }
+    const processes = fakeProcesses()
+    const requests: string[] = []
+    const progress: string[] = []
+    const body = type.includes('html') ? '<html>private</html>' : 'private'
+    const headers = new Headers({ 'content-type': type })
+    if (declared) headers.set('content-length', String(body.length))
+    const error = await installDarwinNodeRuntime({
+      networkRegion: 'mainland-china',
+      architecture: 'arm64',
+      environment: { HOME: home },
+      dependencies: { fetch: async (input, init) => {
+        requests.push(String(input))
+        expect(init?.redirect).toBe('manual')
+        return new Response(body, { status: requests.length === 1 ? first : last, headers })
+      } },
+      darwin: { runProcess: processes.runProcess },
+      onProgress: entry => progress.push(entry.message),
+    }).catch((caught: unknown) => caught)
+
+    expect(requests).toEqual([
+      `https://npmmirror.com/mirrors/node/${archiveFile}`,
+      `https://nodejs.org/dist/${archiveFile}`,
+    ])
+    expect(processes.plans).toEqual([])
+    expect(error).toBeInstanceOf(Error)
+    expect(String(error)).not.toContain('private')
+    expect(progress.join(' ')).not.toContain('private')
+    if (issue) {
+      expect(classifyInstallFailure(error)).toMatchObject({
+        kind: issue === 'content-mismatch' ? 'integrity-or-trust' : 'network',
+        downloadIssue: issue, message: installDownloadMessages[issue],
+      })
+      expect(describeInstallFailure(error, 'install', { kind: 'cli', provider: 'codex' })).toMatchObject({
+        downloadIssue: issue, detail: installDownloadMessages[issue],
+      })
+      expect(progress.at(-1)).toContain(installDownloadMessages[issue])
+    } else {
+      expect(classifyInstallFailure(error)).toEqual({ restart: false, kind: 'network' })
+    }
   })
 
   it.skipIf(process.platform === 'win32')('downloads, verifies and extracts into the product folder', async () => {

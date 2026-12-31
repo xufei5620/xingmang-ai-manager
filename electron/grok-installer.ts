@@ -6,7 +6,10 @@ import { readBoundedUtf8File } from './bounded-file'
 import { downloadDesktopBucketPackage, type DesktopBucketOptions } from './desktop-package-bucket'
 import { createDownloadDeadline, downloadWithResume, DownloadStalledError, verifyDownloadedFile, type ResumableDownloadOptions } from './download-retry'
 import { readGrokBucketRelease } from './grok-bucket'
+import { classifyInstallDownloadIssue, InstallDownloadError } from './install-download-issue'
+import { classifyNetworkFailure, isNetworkAuthenticationResponse, isProxyAuthFailure, proxyAuthRequiredStatus } from './network-failure'
 import { sameLocalPathIdentity } from './path-identity'
+import type { InstallDownloadIssue } from './ui-bridge/core/first-run-contract'
 import { isNewerVersion } from './versions'
 import {
   fetchGrokStableVersion,
@@ -210,7 +213,7 @@ export function validateGrokArtifactResponseUrl(responseUrl: string, expectedUrl
   } catch {
     throw new Error('Grok 二进制下载地址格式无效')
   }
-  if (actual.href !== expected.href) throw new Error('Grok 二进制下载发生了不受信任的重定向')
+  if (actual.href !== expected.href) throw new InstallDownloadError('Grok 二进制下载发生了不受信任的重定向', 'network-login')
 }
 
 /**
@@ -220,11 +223,34 @@ export function validateGrokArtifactResponseUrl(responseUrl: string, expectedUrl
  */
 export const grokDownloadFailedMessage = '无法下载 Grok 安装包，请检查网络后重试。'
 
-export class GrokDownloadFailedError extends Error {
-  constructor(readonly detail: string) {
-    super(grokDownloadFailedMessage)
+export class GrokDownloadFailedError extends InstallDownloadError {
+  constructor(readonly detail: string, downloadIssue?: InstallDownloadIssue) {
+    super(grokDownloadFailedMessage, downloadIssue)
     this.name = 'GrokDownloadFailedError'
   }
+}
+
+// 版本查询会汇总多个地址，续传被拒时也可能只报上次断线。只记最后一次请求的分类，
+// 不读网页、不改响应，也不让迟到的旧请求覆盖当前结果。
+function observeGrokDownload(fetchImpl: GrokVersionFetch) {
+  let issue: InstallDownloadIssue | undefined
+  const request: GrokVersionFetch = async (input, init) => {
+    issue = undefined
+    try {
+      const response = await fetchImpl(input, init)
+      if (!init?.signal?.aborted) {
+        if (response.status === proxyAuthRequiredStatus) issue = 'proxy-auth'
+        else if (response.status === 511 || isNetworkAuthenticationResponse(response.status, response.headers.get('content-type'))) issue = 'network-login'
+      }
+      return response
+    } catch (error) {
+      if (!init?.signal?.aborted) {
+        issue = isProxyAuthFailure(error) ? 'proxy-auth' : classifyInstallDownloadIssue(compactError(error), classifyNetworkFailure(error))
+      }
+      throw error
+    }
+  }
+  return { request, get issue() { return issue } }
 }
 
 function compactError(error: unknown): string {
@@ -300,15 +326,15 @@ async function downloadArtifact(
       if (!response.ok) throw new Error(`返回 HTTP ${response.status}`)
       const contentType = response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase() ?? ''
       if (!['application/octet-stream', 'binary/octet-stream', 'application/x-msdownload'].includes(contentType)) {
-        throw new Error(`返回的不是 Windows 可执行文件（Content-Type: ${contentType || '缺失'}）`)
+        throw new InstallDownloadError('返回的不是 Windows 可执行文件', 'content-mismatch')
       }
       const declaredLength = response.headers.get('content-length')
       if (!declaredLength || !/^\d+$/.test(declaredLength)) {
-        throw new Error('响应缺少有效的 Content-Length')
+        throw new InstallDownloadError('响应缺少有效的 Content-Length', 'content-mismatch')
       }
       const declared = Number(declaredLength)
       if (!Number.isSafeInteger(declared) || declared < minimumBinaryBytes || declared > maximumBinaryBytes) {
-        throw new Error('Grok 二进制文件大小超出 1 MiB 至 512 MiB 安全范围')
+        throw new InstallDownloadError('Grok 二进制文件大小超出 1 MiB 至 512 MiB 安全范围', 'content-mismatch')
       }
       if (!response.body) throw new Error('没有响应正文')
       total = declared
@@ -398,12 +424,13 @@ async function resolveXaiDownloadVersion(
   fetchImpl: GrokVersionFetch,
 ): Promise<{ version: string; preferredStableUrl?: string }> {
   let stable: GrokStableVersionResult
+  const lookup = observeGrokDownload(fetchImpl)
   try {
-    stable = await fetchGrokStableVersion({ fetchImpl, signal: options.signal, assertCurrent: options.assertWorkbenchCurrent })
+    stable = await fetchGrokStableVersion({ fetchImpl: lookup.request, signal: options.signal, assertCurrent: options.assertWorkbenchCurrent })
   } catch (error) {
     options.signal?.throwIfAborted()
     const named = resolveGrokNamedVersion(options.version)
-    if (!named) throw new GrokDownloadFailedError(error instanceof Error ? error.message : String(error))
+    if (!named) throw new GrokDownloadFailedError(error instanceof Error ? error.message : String(error), lookup.issue)
     options.onStableUnavailable?.(`按指定的 ${named} 直接下载；${compactError(error)}`)
     return { version: named }
   }
@@ -421,14 +448,16 @@ async function downloadFromXai(
   options.signal?.throwIfAborted()
   const { version, preferredStableUrl } = await resolveXaiDownloadVersion(options, fetchImpl)
   const errors: string[] = []
+  let issue: InstallDownloadIssue | undefined
   for (const url of buildGrokArtifactUrls(version, architecture, preferredStableUrl)) {
     // 取消之后不许再试下一条镜像:否则点了取消,下载只是换了个地址继续。
     options.signal?.throwIfAborted()
+    const download = observeGrokDownload(fetchImpl)
     try {
       const downloaded = await downloadArtifact(
         url,
         binaryPath,
-        fetchImpl,
+        download.request,
         options.onProgress ?? (() => undefined),
         options.signal,
         options.resumeOptions,
@@ -452,13 +481,14 @@ async function downloadFromXai(
       }
     } catch (error) {
       options.signal?.throwIfAborted()
+      issue = download.issue ?? (error instanceof InstallDownloadError ? error.downloadIssue : undefined)
       errors.push(`${new URL(url).hostname}：${compactError(error)}`)
       // 两个地址发的是同一个文件：签名有效、签名者却对不上，换地址再下一遍 170 MB
       // 结果也一样，国内客户要白等十几分钟才看到这句（#1051）。
       if (error instanceof NativeCliPublisherMismatchError) break
     }
   }
-  throw new GrokDownloadFailedError(`Grok 官方二进制下载或签名校验失败：${errors.join('；')}`)
+  throw new GrokDownloadFailedError(`Grok 官方二进制下载或签名校验失败：${errors.join('；')}`, issue)
 }
 
 export async function downloadLatestGrokBinary(

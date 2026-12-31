@@ -25,7 +25,7 @@ import { buildQuickStart, type QuickStartChange } from './quick-start-undo'
 import { buildSkillProps } from './skill-props'
 import { useFreshSkills } from './use-fresh-skills'
 import type { UnfinishedConversation } from './unfinished-conversation'
-import { describeMissingProvider, emptyChoice, toSelection } from './provider-options'
+import { describeMissingProvider, emptyChoice, networkAuthenticationMessage, toSelection } from './provider-options'
 
 export interface HostHomeProps {
   readonly chat: ChatSession
@@ -48,6 +48,7 @@ export interface HostHomeProps {
   onOpenConversation(id: string): void
   /** 去看装好之前就点了发送的那一条。 */
   onOpenPending(): void
+  onOpenNetworkSettings?(): void
   onOpenTeamwork(conversationId: string): void
   /** 去安装、配置 AI 的那一页。给了编号就停在那张卡片上。 */
   onOpenAgents(toolId?: AgentToolId): void
@@ -59,7 +60,7 @@ const maximumHeroBytes = 10 * 1024 * 1024
 
 function doNothing() {}
 
-export function HostHome({ chat, state, firstRun, platform, openFeatures, offline, teamworks, startTeamwork, teamworkStarter, dark, hero, onHeroChange, onOpenConversation, onOpenPending, onOpenTeamwork, onOpenAgents, onOpenSkills, onNotify, unfinished }: HostHomeProps) {
+export function HostHome({ chat, state, firstRun, platform, openFeatures, offline, teamworks, startTeamwork, teamworkStarter, dark, hero, onHeroChange, onOpenConversation, onOpenPending, onOpenNetworkSettings, onOpenTeamwork, onOpenAgents, onOpenSkills, onNotify, unfinished }: HostHomeProps) {
   const [now] = useState(() => new Date())
   useFreshSkills(chat, null)
   useLayoutEffect(() => chat.leaveProject(), [chat])
@@ -173,6 +174,7 @@ export function HostHome({ chat, state, firstRun, platform, openFeatures, offlin
         // 正在「AI 智能体」那边装：底边写着装到哪了，这一句留给发送按钮的提示。
         sendBlockedBy: blockedBy ?? (installingElsewhere ? `${provider.name} 装好后可以发送` : undefined),
         onReloadModels: offline || busy ? undefined : models.reload,
+        onOpenNetworkSettings: blockedBy === networkAuthenticationMessage ? onOpenNetworkSettings : undefined,
         installShownBelow: blockedBy === undefined && install !== undefined && provider.installable === true,
         // 分工要主 AI 现在就能用，不排到装好以后。
         sendsWhenReady: queues && !teamworkEnabled,

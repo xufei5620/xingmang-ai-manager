@@ -1248,6 +1248,8 @@ interface RequestContext {
 
 interface PerformRequestInit {
   method: 'GET' | 'POST' | 'PUT' | 'DELETE'
+  /** 仅用于区分网络认证网页与业务拒绝，不发给服务器。 */
+  networkHint?: 'login' | 'models'
   /** 充值和订阅在排队、续期或线路切换后重验。不能随请求发送。 */
   beforeOrder?: () => void
   headers?: Record<string, string>
@@ -1387,7 +1389,6 @@ async function performRequestOnce(
 ): Promise<NewApiRawResponse> {
   init.beforeOrder?.()
   const url = new URL(pathName, ctx.origin)
-  const login = pathName === loginPath || pathName === loginTwoFactorPath
   const controller = new AbortController()
   const timeout = setTimeout(() => controller.abort(), ctx.timeoutMs)
   timeout.unref?.()
@@ -1439,20 +1440,22 @@ async function performRequestOnce(
         payload = null
       }
     }
-    // 登录的 401 只有在确实是账号服务的回答时才能当成密码错误。已知的服务防护页仍按服务不可用处理。
-    if (login && response.status !== proxyAuthRequiredStatus
+    // 认证网页的 401 不能当成密码错误或登录过期。已知的服务防护页仍按服务不可用处理。
+    if (init.networkHint && response.status !== proxyAuthRequiredStatus
       && !isRecord(payload) && isNetworkAuthenticationResponse(response.status, response.headers.get('content-type'), bodyText)) {
       if (isServiceUnavailableResponse({ status: response.status, headers: response.headers, json: false, bodyText })) {
         throw new NewApiNetworkError('serviceUnavailable', `HTTP ${response.status}`)
       }
-      if (response.status === 401 || response.status === 403) throw new NewApiLoginAuthResponseError('intercepted')
+      if (init.networkHint === 'login' && (response.status === 401 || response.status === 403)) {
+        throw new NewApiLoginAuthResponseError('intercepted')
+      }
       throw new NewApiNetworkError('intercepted')
     }
     return { status: response.status, ok: response.ok, payload, headers: response.headers, diagnostics }
   } catch (cause) {
     // 流也能直接抛字符串，诊断表只能挂在对象上。把原值留在 cause，照旧按它判断能否重发。
-    const error = login && diagnostics?.status === proxyAuthRequiredStatus && (typeof cause !== 'object' || cause === null)
-      ? new Error('登录响应读取失败', { cause }) : cause
+    const error = init.networkHint && diagnostics?.status === proxyAuthRequiredStatus && (typeof cause !== 'object' || cause === null)
+      ? new Error('响应读取失败', { cause }) : cause
     noteRequestDiagnostics(error, diagnostics)
     if (error instanceof NewApiNetworkError) throw error
     if (error instanceof Error && error.name === 'AbortError') {
@@ -1477,11 +1480,14 @@ function proxyAuthSummary(reason: NetworkFailureReason, error: unknown, diagnost
   return diagnostics?.status === proxyAuthRequiredStatus || isProxyAuthFailure(error) ? proxyAuthRequiredMessage : undefined
 }
 
-// 只在原有直连、重发判断结束后统一登录提示。尤其是能正常读完的 407，不能让它多发一次密码。
-async function performLoginRequest(ctx: RequestContext, pathName: string, body: unknown, label: string): Promise<NewApiRawResponse> {
+// 登录和模型查询都在原有直连、重发判断结束后统一提示，读完的 407 不再触发额外请求。
+async function performLoginOrModelRequest(
+  ctx: RequestContext, pathName: string, init: PerformRequestInit, label: string,
+): Promise<NewApiRawResponse> {
+  const networkHint = pathName === loginPath || pathName === loginTwoFactorPath ? 'login' : 'models'
   let raw: NewApiRawResponse
   try {
-    raw = await performRequest(ctx, pathName, { method: 'POST', body }, label)
+    raw = await performRequest(ctx, pathName, { ...init, networkHint }, label)
   } catch (cause) {
     if (cause instanceof NewApiLoginAuthResponseError) throw cause
     const proxy = requestDiagnosticsOf(cause)?.status === proxyAuthRequiredStatus || isProxyAuthFailure(cause)
@@ -1490,7 +1496,8 @@ async function performLoginRequest(ctx: RequestContext, pathName: string, body: 
       networkAuthenticationMessage, cause instanceof NewApiNetworkError ? cause.failureCode : null))
   }
   if (raw.status !== proxyAuthRequiredStatus) return raw
-  const error = new NewApiLoginAuthResponseError('proxy')
+  const error = networkHint === 'login' ? new NewApiLoginAuthResponseError('proxy')
+    : new NewApiNetworkError('proxy', undefined, networkAuthenticationMessage)
   noteRequestDiagnostics(error, raw.diagnostics)
   throw error
 }
@@ -3837,7 +3844,7 @@ export function createNewApiClient(options: NewApiClientOptions = {}): NewApiCli
     if (input.turnstileToken) body.turnstile = input.turnstileToken
     const secrets = [password, ...(input.turnstileToken ? [input.turnstileToken] : [])]
     let raw: NewApiRawResponse
-    try { raw = await performLoginRequest(ctx, loginPath, body, '账号登录') }
+    try { raw = await performLoginOrModelRequest(ctx, loginPath, { method: 'POST', body }, '账号登录') }
     catch (error) { assertAuthAttempt(attempt, owner); throw error }
     if (!isCurrentAuthAttempt(attempt, owner)) {
       endAbandonedLogin(raw, () => parseLoginResponseData(unwrapLoginEnvelope(raw, secrets)))
@@ -3863,7 +3870,7 @@ export function createNewApiClient(options: NewApiClientOptions = {}): NewApiCli
     const owner = ownerGeneration
     const body = { code, flow_token: input.flowToken }
     let raw: NewApiRawResponse
-    try { raw = await performLoginRequest(ctx, loginTwoFactorPath, body, '两步验证登录') }
+    try { raw = await performLoginOrModelRequest(ctx, loginTwoFactorPath, { method: 'POST', body }, '两步验证登录') }
     catch (error) { assertAuthAttempt(attempt, owner); throw error }
     if (!isCurrentAuthAttempt(attempt, owner)) {
       endAbandonedLogin(raw, () => parseLoginResponseData(unwrapTwoFactorLoginEnvelope(raw, [code, input.flowToken])))
@@ -4408,7 +4415,7 @@ export function createNewApiClient(options: NewApiClientOptions = {}): NewApiCli
   )
 
   const loadUsableGroups = async (current: InternalSession): Promise<NewApiUsableGroup[]> => {
-    const raw = await performRequest(
+    const raw = await performLoginOrModelRequest(
       ctx,
       userGroupsPath,
       { method: 'GET', headers: authHeaders(current) },
@@ -4428,7 +4435,7 @@ export function createNewApiClient(options: NewApiClientOptions = {}): NewApiCli
   const listGroupModels = (groupInput: string): Promise<string[]> => withReadSession(async (current) => {
     const group = groupInput.trim()
     if (!group || group.length > 128 || /[\x00-\x1F\x7F]/.test(group)) throw new Error('分组格式错误')
-    const raw = await performRequest(
+    const raw = await performLoginOrModelRequest(
       ctx,
       `${userModelsPath}?${new URLSearchParams({ group }).toString()}`,
       { method: 'GET', headers: authHeaders(current) },

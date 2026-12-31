@@ -153,7 +153,9 @@ function selectDefault(
 }
 
 // Only our own wording goes out, never what the tool said.
-function toolFault(id: ServiceProviderId, code: ChatErrorCode, actionHint: unknown): CatalogFault {
+function toolFault(id: ServiceProviderId, code: ChatErrorCode, actionHint: unknown, customerMessage?: string): CatalogFault {
+  // DeepSeek 在读取工具选项时就会查询账号，可能还没有走到下面的 accountModels。
+  if (code === 'NETWORK_ERROR' && customerMessage === networkAuthenticationMessage) return new CatalogFault(code, networkAuthenticationMessage)
   return code === 'PROVIDER_UNAVAILABLE' && actionHint === 'install-tool'
     ? new CatalogFault(code, `请在星芒里重新安装 ${displayNames[id]}。`, true)
     : new CatalogFault(code)
@@ -259,13 +261,13 @@ export function createNativeChatCatalog(deps: NativeChatCatalogDeps): NativeChat
     try {
       native = await (resume ? deps.readOptions(lease, id, folder, resume) : deps.readOptions(lease, id, folder))
     } catch (error) {
-      if (error instanceof NativeChatAdapterError && isChatErrorCode(error.code)) throw toolFault(id, error.code, error.actionHint)
+      if (error instanceof NativeChatAdapterError && isChatErrorCode(error.code)) throw toolFault(id, error.code, error.actionHint, error.customerMessage)
       throw new CatalogFault('PROVIDER_UNAVAILABLE')
     }
     check(lease)
     if (!native.ok) {
       const code = isChatErrorCode(native.error.code) ? native.error.code : 'PROVIDER_UNAVAILABLE'
-      if (code !== 'TOOL_NOT_INSTALLED') throw toolFault(id, code, native.error.actionHint)
+      if (code !== 'TOOL_NOT_INSTALLED') throw toolFault(id, code, native.error.actionHint, native.error.customerMessage)
     }
     const models = await accountModels(lease, id, resume)
     // Checked last: do not send the customer to install a tool this account cannot use.

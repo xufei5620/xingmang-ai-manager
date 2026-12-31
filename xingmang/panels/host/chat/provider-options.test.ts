@@ -66,6 +66,16 @@ describe('provider options', () => {
     expect(diffChoice(full, { ...full, permissionMode: 'ask' })).toEqual({ permissionMode: 'ask' })
   })
 
+  it.each([['dsh', 'DeepSeek'], ['codex', 'Codex'], ['claude', 'Claude Code']])('keeps only the fixed network sign-in notice in the %s composer', (id, displayName) => {
+    const message = '当前网络需要先登录认证，或请求被网络拦截。请先在浏览器中完成上网认证，或检查「网络设置」。'
+    const blocked = (unavailableReason: string) => {
+      const provider = toComposerProvider(createFakeProvider(id, { displayName, availability: 'unavailable', models: [], unavailableReason }))
+      return findSendBlock(provider, toSelection(provider, emptyChoice, null), [])
+    }
+    expect(blocked(message)).toBe(message)
+    expect(blocked(message + ' private-portal')).toBe(displayName + ' 模型读取失败，请检查网络后重试。')
+  })
+
   it('blocks sending to an AI that is not installed', () => {
     const missing = toComposerProvider(createFakeProvider('claude', { availability: 'not-installed', models: [] }))
     expect(missing).toMatchObject({ unavailable: true, stateLabel: '未安装' })

@@ -42,7 +42,7 @@ import { createChatSession, emptyChatState } from './chat/chat-session'
 import { HostConversation } from './chat/HostConversation'
 import { HostHistory } from './chat/HostHistory'
 import { HostHome } from './chat/HostHome'
-import { describeMissingProvider } from './chat/provider-options'
+import { describeMissingProvider, networkAuthenticationMessage } from './chat/provider-options'
 import { useUnfinishedConversation } from './chat/unfinished-conversation'
 import { fitToDraft } from './composer-draft'
 import { HostPendingMessage } from './first-run/HostPendingMessage'
@@ -770,13 +770,19 @@ export function HostApp(props: HostAppProps) {
   }, [showingPending, pendingSend])
 
   const privacy = findSettingsPage(availableSettingsPages(settingsPages, hostState.authenticated), 'privacy')
+  const openNetworkSettings = settingsPages.some(page => page.section === 'network' && !page.failed) ? () => openSection('network') : undefined
+  // 新建对话前的分组查询失败时还没有对话卡片，入口跟着本次提示走，不重发草稿。
+  const homeToast = toast?.text === networkAuthenticationMessage && !toast.actionLabel && place.trail.current === 'home'
+    && !openSettings && !navigationPaused && openNetworkSettings
+    ? { ...toast, actionLabel: '网络设置', onAction: openNetworkSettings }
+    : toast
   const shell = {
     platform: hostState.platform,
     theme: hostState.theme,
     windowActions,
     maximized: hostState.maximized,
     fullScreen: hostState.fullScreen,
-    toast: expiredWorkToast ? undefined : toast,
+    toast: expiredWorkToast ? undefined : homeToast,
     onToastDismiss: dismissToast,
     onOpenPrivacy: privacy && !privacy.failed && hostState.phase !== 'starting' && hostState.phase !== 'expired' && !navigationPaused
       ? () => openSection('privacy', { kind: 'reporting-notice' })
@@ -1016,7 +1022,7 @@ export function HostApp(props: HostAppProps) {
           onNewConversation={() => void continueInNew(conversationId, columnToolId)}
           onRecharge={() => openPage('recharge', 'page')}
           onOpenDisabledKeys={() => openSection('api-keys', { kind: 'show-disabled-keys' })}
-          onOpenNetworkSettings={settingsPages.some(page => page.section === 'network' && !page.failed) ? () => openSection('network') : undefined}
+          onOpenNetworkSettings={openNetworkSettings}
           // 过期时“登录已过期”的卡片已经在上面了；软件还没发现过期的，请客户自己退出再登。
           onSignIn={() => hostState.phase !== 'expired' && notify('请在账号菜单中退出登录，然后重新登录')}
           onOpenAgents={() => openPage('agents', 'page')}
@@ -1045,6 +1051,7 @@ export function HostApp(props: HostAppProps) {
         }}
         onOpenConversation={openConversation}
         onOpenPending={() => openConversation(pendingMessageId)}
+        onOpenNetworkSettings={openNetworkSettings}
         onOpenTeamwork={openTeamwork}
         onOpenAgents={openAgents}
         onOpenSkills={() => openPage('skills', 'page')}

@@ -3255,6 +3255,28 @@ describe('listKeys', () => {
 })
 
 describe('listGroupModels', () => {
+  it.each([407, 403, 401, 200])('recognizes an HTTP %i network sign-in response when reading models without a replay', async status => {
+    const fetchImpl = vi.fn<NewApiFetch>()
+    const retryOffProxy = vi.fn(async () => true)
+    const client = await authenticatedClient(fetchImpl, { retryOffProxy })
+    fetchImpl.mockResolvedValueOnce(new Response(status === 407 ? null : '<form>private-portal</form>', { status }))
+    await expect(client.listGroupModels('GPT')).rejects.toMatchObject({ message: networkAuthenticationMessage })
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+    expect(retryOffProxy).not.toHaveBeenCalled()
+  })
+
+  it('keeps group and model business refusals and known protection pages separate from network sign-in', async () => {
+    const fetchImpl = vi.fn<NewApiFetch>()
+    const client = await authenticatedClient(fetchImpl)
+    for (const read of [client.listUsableGroups, () => client.listGroupModels('GPT')]) {
+      fetchImpl.mockResolvedValueOnce(failureResponse('分组不可用', 403))
+      await expect(read()).rejects.toThrow('分组不可用')
+      fetchImpl.mockResolvedValueOnce(new Response('<html>private</html>', { status: 403, headers: { 'cf-mitigated': 'challenge' } }))
+      await expect(read()).rejects.toMatchObject({ reason: 'serviceUnavailable' })
+    }
+    expect(fetchImpl).toHaveBeenCalledTimes(4)
+  })
+
   it('requires login before it can be called', async () => {
     const fetchImpl = vi.fn<NewApiFetch>()
     const client = createNewApiClient({ baseUrl: testBaseUrl, fetchImpl })

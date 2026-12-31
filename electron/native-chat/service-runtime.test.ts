@@ -6,7 +6,7 @@ import { ChatKeyQuotaExhaustedError, type ResolvedChatCredential } from '../chat
 import { bundledDeepSeekCodexModelCatalogSource, readBundledCodexModelCatalog } from '../codex-model-catalog'
 import type { CodexhostHost } from '../codexhost-host'
 import { networkAuthenticationMessage, networkFailureMessages } from '../network-failure'
-import { ChatKeyDisabledError, NewApiNetworkError } from '../new-api-client'
+import { ChatKeyDisabledError, createNewApiClient, NewApiNetworkError, type NewApiFetch } from '../new-api-client'
 import { relayQuotaFailureMessages } from '../relay-quota-failure'
 import { requireRelaySite, type RelayEndpointId } from '../relay-sites'
 import { resolveCliCommand } from '../tool-installation'
@@ -555,7 +555,7 @@ describe('native chat runtime', () => {
     expect(f.runtime.getSensitiveValues()).toEqual([])
   })
 
-  function flashFixture(chooseDeepSeekGroup?: ChooseDeepSeekGroup) {
+  function flashFixture(chooseDeepSeekGroup?: ChooseDeepSeekGroup, listUsableGroups?: () => Promise<{ name: string }[]>) {
     const old = 'deepseek-v4-flash'
     const current = 'deepseek-flash'
     const pro = 'deepseek-v4-pro'
@@ -566,7 +566,7 @@ describe('native chat runtime', () => {
       currentLease, chooseDeepSeekGroup,
       accountService: {
         getActiveSiteId: () => 'solov',
-        listUsableGroups: async () => [...offered.keys()].map(name => ({ name })),
+        listUsableGroups: listUsableGroups ?? (async () => [...offered.keys()].map(name => ({ name }))),
         listGroupModels: async name => offered.get(name) ?? [],
       },
     })
@@ -606,6 +606,58 @@ describe('native chat runtime', () => {
       signOut: () => { owner = { ...account, sessionRevision: 7 } },
     }
   }
+
+  async function signedInWithGroupReply(reply: () => Response) {
+    const retryOffProxy = vi.fn(async () => true)
+    const fetchImpl = vi.fn<NewApiFetch>(async () => reply())
+    fetchImpl.mockResolvedValueOnce(Response.json({ success: true, data: {
+      access_token: 'fixture', user: { id: account.userId, username: 'fixture', group: 'default', role: 1 },
+    } }))
+    const client = createNewApiClient({ baseUrl: 'https://account.invalid', fetchImpl, retryOffProxy })
+    await client.login({ username: 'fixture', password: 'fixture-only' })
+    fetchImpl.mockClear()
+    return { client, fetchImpl, retryOffProxy }
+  }
+
+  it.each([407, 403, 401, 200])('keeps the network sign-in hint from the group query through the catalog and first DeepSeek send (%i)', async status => {
+    const { client, fetchImpl, retryOffProxy } = await signedInWithGroupReply(
+      () => new Response(status === 407 ? null : '<html>private-portal</html>', { status }),
+    )
+    const models = createNativeChatAccountModels({
+      currentLease: () => account,
+      accountService: { getActiveSiteId: () => 'solov', listUsableGroups: client.listUsableGroups, listGroupModels: client.listGroupModels },
+    })
+    const home = chatFixture({}, { listAccountModels: models.listAccountModels })
+    const catalog = take(await home.chat.listProviders())
+    expect.soft(catalog.providers.map(item => item.unavailableReason)).toEqual(Array(3).fill(networkAuthenticationMessage))
+    let connected = false
+    const deepSeek = flashFixture(undefined, async () => connected ? [{ name: 'Alpha' }] : client.listUsableGroups())
+    const result = await deepSeek.chat.createConversation({ providerId: 'dsh', permissionMode: 'ask' })
+    const expected = { ok: false, error: { code: 'NETWORK_ERROR', customerMessage: networkAuthenticationMessage } }
+    expect.soft(result).toMatchObject(expected)
+    connected = true
+    const id = await deepSeek.create('dsh')
+    connected = false
+    const firstSend = await deepSeek.send(id)
+    expect.soft(firstSend).toMatchObject(expected)
+    expect(JSON.stringify([catalog, result, firstSend])).not.toContain('private-portal')
+    expect(fetchImpl.mock.calls.map(([url]) => new URL(url).pathname)).toEqual(Array(5).fill('/api/user/self/groups'))
+    expect(retryOffProxy).not.toHaveBeenCalled()
+    expect(deepSeek.resolveCredential).not.toHaveBeenCalled()
+    expect(deepSeek.sent).toEqual([])
+  })
+
+  it.each([new Error('private-portal'), 'private-portal'])('recognizes a proxy challenge even if the group response body breaks without an error code (%#)', async cause => {
+    const { client, fetchImpl, retryOffProxy } = await signedInWithGroupReply(() => new Response(new ReadableStream({
+      start(controller) { controller.error(cause) },
+    }), { status: 407 }))
+    const f = flashFixture(undefined, client.listUsableGroups)
+    const result = await f.chat.createConversation({ providerId: 'dsh', permissionMode: 'ask' })
+    expect(result).toMatchObject({ ok: false, error: { code: 'NETWORK_ERROR', customerMessage: networkAuthenticationMessage } })
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+    expect(retryOffProxy).not.toHaveBeenCalled()
+    expect(f.resolveCredential).not.toHaveBeenCalled()
+  })
 
   async function oldFlash(choose: ChooseDeepSeekGroup) {
     const f = flashFixture(choose)

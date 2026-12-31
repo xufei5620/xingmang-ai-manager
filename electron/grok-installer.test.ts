@@ -4,6 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import fc from 'fast-check'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { describeInstallFailure } from './agents/install-progress'
 import {
   buildGrokArtifactUrls,
   cleanupDownloadedGrokBinary,
@@ -260,6 +261,16 @@ describe('Grok signed binary installer', () => {
       }
     }
 
+    it('keeps proxy authentication when even the version lookup fails', async () => {
+      const f = stableDownSetup()
+      const fetchImpl = vi.fn<GrokVersionFetch>(async () => new Response('private', { status: 407 }))
+      const error = await downloadLatestGrokBinary({ ...f.options, fetchImpl }).catch((caught: unknown) => caught)
+      expect(fetchImpl.mock.calls.map(([input]) => String(input))).toEqual(stableUrls)
+      expect(describeInstallFailure(error, 'install', { kind: 'cli', provider: 'grok' })).toMatchObject({
+        reason: 'network', downloadIssue: 'proxy-auth', detail: expect.stringContaining('代理需要认证'),
+      })
+    })
+
     it('downloads a named version straight from the official directory and still checks the signature', async () => {
       const f = stableDownSetup()
       const result = await downloadLatestGrokBinary({ ...f.options, version: '1.0.46' })
@@ -383,6 +394,63 @@ describe('Grok signed binary installer', () => {
         },
       }
     }
+
+    it.each([
+      [407, 'text/html', 'proxy-auth', '代理需要认证'],
+      [511, 'text/plain', 'network-login', '上网认证'],
+      [302, 'text/plain', 'network-login', '上网认证'],
+      [403, 'text/html', 'network-login', '上网认证'],
+      [200, 'text/html', 'network-login', '上网认证'],
+      [200, 'application/json', 'content-mismatch', '下载内容不符'],
+      [200, 'application/octet-stream', 'content-mismatch', '下载内容不符'],
+    ] as const)('passes only the %s %s download issue to the Windows Grok card', async (status, type, downloadIssue, explanation) => {
+      const f = setup(() => new Response('private page', { status, headers: { 'content-type': type, 'content-length': '12' } }))
+      const verifyBinary = vi.fn(fakeVerification)
+      const error = await downloadLatestGrokBinary({ ...f.options, verifyBinary }).catch((caught: unknown) => caught)
+      expect(error).toBeInstanceOf(GrokDownloadFailedError)
+      expect(error).toMatchObject({ message: grokDownloadFailedMessage })
+      expect(JSON.stringify(error)).not.toContain('private')
+      expect(f.requests.map(({ url }) => url)).toEqual(buildGrokArtifactUrls('1.0.62', 'x64'))
+      expect(f.waits).toEqual([])
+      expect(verifyBinary).not.toHaveBeenCalled()
+      const card = describeInstallFailure(error, 'install', { kind: 'cli', provider: 'grok' })
+      expect(card).toMatchObject({
+        reason: downloadIssue === 'content-mismatch' ? 'integrity-or-trust' : 'network',
+        downloadIssue, detail: expect.stringContaining(explanation),
+      })
+      expect(JSON.stringify(card)).not.toMatch(/private|x\.ai|googleapis|HTTP|Content-Type|已清理/)
+    })
+
+    it('keeps refusing a different binary URL without passing its address to the card', async () => {
+      const f = setup(() => responseWithUrl(null, { status: 200 }, 'https://portal.invalid/private'))
+      const error = await downloadLatestGrokBinary(f.options).catch((caught: unknown) => caught)
+      expect(f.requests.map(({ url }) => url)).toEqual(buildGrokArtifactUrls('1.0.62', 'x64'))
+      expect(error).toMatchObject({ detail: expect.stringContaining('不受信任的重定向') })
+      const card = describeInstallFailure(error, 'install', { kind: 'cli', provider: 'grok' })
+      expect(card).toMatchObject({ reason: 'network', downloadIssue: 'network-login' })
+      expect(JSON.stringify(card)).not.toMatch(/portal|private/)
+    })
+
+    it('keeps the proxy challenge on a refused resume without replaying the request', async () => {
+      const f = setup((_url, range) => range === null
+        ? binaryResponse(halfBody('reset'), { ETag: '"grok"' })
+        : new Response(null, { status: 407 }))
+      const error = await downloadLatestGrokBinary(f.options).catch((caught: unknown) => caught)
+      expect(f.requests.map(({ url, range }) => [url, range])).toEqual(
+        buildGrokArtifactUrls('1.0.62', 'x64').flatMap(url => [[url, null], [url, `bytes=${half}-`]]),
+      )
+      expect(describeInstallFailure(error, 'install', { kind: 'cli', provider: 'grok' })).toMatchObject({
+        reason: 'network', downloadIssue: 'proxy-auth',
+      })
+    })
+
+    it('does not repeat the proxy hint when the final Grok address reports a server failure', async () => {
+      const f = setup((url) => new Response(null, { status: url === firstUrl ? 407 : 503 }))
+      const error = await downloadLatestGrokBinary(f.options).catch((caught: unknown) => caught)
+      const card = describeInstallFailure(error, 'install', { kind: 'cli', provider: 'grok' })
+      expect(card).not.toHaveProperty('downloadIssue')
+      expect(card.detail).toBe(grokDownloadFailedMessage)
+    })
 
     it('picks a reset download up where it stopped on the same address', async () => {
       const f = setup((_url, range) => range === null

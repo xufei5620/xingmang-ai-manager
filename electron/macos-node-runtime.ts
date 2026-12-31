@@ -6,10 +6,12 @@ import {
   trustedCommandEnvironment,
   type CommandResult,
 } from './command-runner'
+import { installDownloadMessages } from './install-download-issue'
 import { darwinDeveloperIdVerificationArgv } from './macos-code-signing'
 import { managedNodeRuntimeBinDirectory, managedNodeRuntimeRoot, managedProductRoot } from './managed-cli-paths'
 import {
   downloadNodeRuntimePackage,
+  nodeRuntimeDownloadIssue,
   nodeRuntimeDownloadSources,
   nodeRuntimePackageFileName,
   nodeRuntimeSourceUrl,
@@ -22,6 +24,7 @@ import {
   type NodeRuntimeInstallResult,
 } from './node-runtime'
 import { assertPlainDirectory, ensureTrustedDirectory } from './trusted-temp'
+import type { InstallDownloadIssue } from './ui-bridge/core/first-run-contract'
 import { nodeVersionStatus } from './versions'
 
 /**
@@ -190,6 +193,12 @@ export async function replaceDarwinNodeRuntime(extracted: string, target: string
 
 type FailureStage = 'network' | 'verify'
 
+interface DarwinNodeRuntimeFailure {
+  stage: FailureStage
+  detail: string
+  downloadIssue?: InstallDownloadIssue
+}
+
 async function installFromSource(
   source: NodeRuntimeDownloadSource,
   architecture: NodeRuntimeArchitecture,
@@ -262,14 +271,11 @@ async function installFromSource(
   await replaceDarwinNodeRuntime(extracted, target, staging)
 }
 
-/**
- * 两个下载源都没成功时给客户看的那句话。只要有一个源是在下载之前就断的（查不到版本、
- * 下不下来），多半是网络问题；文件对不上、签名不对属于另一类，不能说成网不好。
- */
-export function darwinNodeRuntimeFailureMessage(
-  failures: ReadonlyArray<{ stage: FailureStage; detail: string }>,
-): string {
-  const details = failures.map((failure) => failure.detail).join('；')
+/** 首页和智能体页还会按这句话选操作，不能让前一个源的认证提示盖过最后一次失败。 */
+export function darwinNodeRuntimeFailureMessage(failures: readonly DarwinNodeRuntimeFailure[]): string {
+  const issue = failures.at(-1)?.downloadIssue
+  if (issue) return `Node.js 下载失败：${installDownloadMessages[issue]}`
+  const details = failures.filter(failure => !failure.downloadIssue).map(failure => failure.detail).join('；')
   const headline = failures.length > 0 && failures.every((failure) => failure.stage === 'network')
     ? 'Node.js 下载失败，可能是网络不稳定，请再次点击「准备 Node.js」。'
     : 'Node.js 准备失败，请再次点击「准备 Node.js」；如仍失败，请联系客服。'
@@ -295,7 +301,7 @@ export async function installDarwinNodeRuntime(
   const staging = await fs.promises.mkdtemp(path.join(runtimeParent, stagingPrefix))
   await fs.promises.chmod(staging, 0o700)
 
-  const failures: Array<{ stage: FailureStage; detail: string }> = []
+  const failures: DarwinNodeRuntimeFailure[] = []
   try {
     for (const source of nodeRuntimeDownloadSources(await resolveNodeRuntimeNetworkRegion(options.networkRegion))) {
       throwIfAborted(options.signal)
@@ -331,7 +337,12 @@ export async function installDarwinNodeRuntime(
         }
       } catch (error) {
         if (options.signal?.aborted) throw error
-        failures.push({ stage: stage.current, detail: `${source.label}：${errorText(error)}` })
+        const reason = errorText(error)
+        failures.push({
+          stage: stage.current,
+          detail: `${source.label}：${reason}`,
+          downloadIssue: stage.current === 'network' ? nodeRuntimeDownloadIssue(error, reason) : undefined,
+        })
         report(options, {
           phase: 'resolving',
           source: source.id,

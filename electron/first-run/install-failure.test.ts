@@ -88,6 +88,13 @@ describe('classifyInstallFailure', () => {
     }
   })
 
+  it('separates the official DeepSeek package mismatch from local component checks', () => {
+    expect(classifyInstallFailure(new Error('DeepSeek Harness 官方安装包校验失败，已停止安装'))).toEqual({
+      restart: false, kind: 'integrity-or-trust', downloadIssue: 'content-mismatch',
+      message: '下载内容不符，已停止安装。请换用可信网络后重试。',
+    })
+  })
+
   it.each([
     ['network', new Error('npm 官方源：无法解析下载源地址（错误码 ENOTFOUND）')],
     ['network', new Error('Claude Code 安装失败：安装前需先在 npm 官方源核对安装清单，此步骤连接失败。请更换网络（如手机热点）后重试。')],
@@ -118,7 +125,6 @@ describe('classifyInstallFailure', () => {
     ['integrity-or-trust', new Error('DeepSeek Harness 主程序校验失败，请重新安装')],
     ['integrity-or-trust', new Error('DeepSeek Harness 聊天组件校验失败')],
     ['network', new Error('DeepSeek Harness 安装失败：下载超时（错误码 ETIMEDOUT）')],
-    ['integrity-or-trust', new Error('DeepSeek Harness 官方安装包校验失败，已停止安装')],
     ['integrity-or-trust', new Error('DeepSeek Harness 安装清单发生变化，已停止安装', { cause: new Error('ETIMEDOUT') })],
     ['integrity-or-trust', new Error('Node.js 自动安装失败：下载的安装包未通过校验，已删除。')],
     ['unknown', new Error('something else')],

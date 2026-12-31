@@ -99,8 +99,11 @@ export function buildPermissionOptions(providerId: string, modes: readonly ChatP
   return before < 0 ? [...listed, planPermission] : [...listed.slice(0, before), planPermission, ...listed.slice(before)]
 }
 
+export const networkAuthenticationMessage = '当前网络需要先登录认证，或请求被网络拦截。请先在浏览器中完成上网认证，或检查「网络设置」。'
+
 function modelReadFailure({ availability, unavailableReason, displayName, models }: ChatProviderOption): string | undefined {
   if (models.length || (availability !== 'unavailable' && availability !== 'not-configured')) return
+  if (availability === 'unavailable' && unavailableReason === networkAuthenticationMessage) return networkAuthenticationMessage
   switch (providerProblem(unavailableReason)) {
     case 'reinstall': return `请在星芒里重新安装 ${displayName}。`
     case 'group': return '当前账号不能使用这个分组，请改用其他 AI 或联系客服。'

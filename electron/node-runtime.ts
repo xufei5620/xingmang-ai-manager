@@ -503,6 +503,12 @@ function nodeDownloadFailure(response: Response): Error {
     ? new NodeDownloadError('network-login', message) : new Error(message)
 }
 
+/** 同样的状态码和大小错误可能来自网页或普通文件，拼成各源的文字之前先保留下载器的判断。 */
+export function nodeRuntimeDownloadIssue(error: unknown, reason: string, connection = classifyNetworkFailure(error)) {
+  if (error instanceof NodeDownloadError) return error.issue
+  return isProxyAuthFailure(error) ? 'proxy-auth' : classifyInstallDownloadIssue(reason, connection)
+}
+
 function nodeInstallFailureReason(error: unknown): { rank: number; sentence: string } {
   if (error instanceof NodeDownloadError) return { rank: 2, sentence: installDownloadMessages[error.issue] }
   const connection = classifyNetworkFailure(error)
@@ -514,7 +520,7 @@ function nodeInstallFailureReason(error: unknown): { rank: number; sentence: str
   if (/SHA-256|数字签名|签名|校验后发生变化|安装包大小无效|内容过小|下载不完整|超过 160 MB/.test(reason)) {
     return { rank: 2, sentence: '下载的安装包未通过校验，已删除。请点击「重试」；如持续出现，请更换网络。' }
   }
-  const issue = isProxyAuthFailure(error) ? 'proxy-auth' : classifyInstallDownloadIssue(reason, connection)
+  const issue = nodeRuntimeDownloadIssue(error, reason, connection)
   if (issue) return { rank: 2, sentence: installDownloadMessages[issue] }
   const status = /^HTTP (\d{3})$/.exec(reason)?.[1]
   // 连上了、下载源那边自己出错，跟这台电脑的网络无关；说成「网络不通」会和错误框「下载源暂时出错」打架。

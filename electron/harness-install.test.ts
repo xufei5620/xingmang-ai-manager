@@ -4,6 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import fc from 'fast-check'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { describeInstallFailure } from './agents/install-progress'
 import * as bounded from './bounded-file'
 import * as cliInstall from './cli-install-service'
 import * as commands from './command-runner'
@@ -508,9 +509,18 @@ describe('official DeepSeek Harness installation', () => {
   it('rejects a changed official digest even when its shape is valid', async () => {
     const { options, execute, fetchMetadata } = await fixture()
     fetchMetadata.mockResolvedValueOnce(Response.json({ name, version, dist: { integrity: `sha512-${Buffer.alloc(64).toString('base64')}` } }))
-    await expect(ensureHarnessInstallation(options)).rejects.toThrow()
-    expect(execute.mock.calls.some(([spec]) => spec.argv.includes('install'))).toBe(false)
+    const installation = ensureHarnessInstallation(options)
+    await expect(installation).rejects.toThrow('DeepSeek Harness 官方安装包校验失败，已停止安装')
+    const error = await installation.catch((caught: unknown) => caught)
+    expect(fetchMetadata).toHaveBeenCalledOnce()
+    expect(execute.mock.calls.map(([spec]) => spec.argv)).toEqual([['--version']])
     expect(await inspectHarnessInstallation(options)).toBeNull()
+    expect(classifyInstallFailure(error)).toMatchObject({
+      restart: false, kind: 'integrity-or-trust', downloadIssue: 'content-mismatch', message: expect.stringContaining('下载内容不符'),
+    })
+    expect(describeInstallFailure(error, 'install', { kind: 'deepseek' })).toMatchObject({
+      reason: 'integrity-or-trust', downloadIssue: 'content-mismatch', detail: expect.stringContaining('下载内容不符'),
+    })
   })
 
   it('rejects arbitrary substitutions in a transitive tarball URL with random inputs', async () => {

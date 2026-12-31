@@ -1,6 +1,13 @@
 import { classifyNetworkFailure, isProxyAuthFailure, networkAuthenticationMessage } from './network-failure'
 import type { InstallDownloadIssue } from './ui-bridge/core/first-run-contract'
 
+/** 日志可以保留多个来源的详情，安装卡片只取本次失败的分类。 */
+export class InstallDownloadError extends Error {
+  constructor(message: string, readonly downloadIssue?: InstallDownloadIssue) {
+    super(message)
+  }
+}
+
 /** Only after a download has failed. These hints must never decide which URL to trust or whether to retry. */
 export const installDownloadMessages: Readonly<Record<InstallDownloadIssue, string>> = {
   'proxy-auth': '代理需要认证，请联系网络管理员或更换网络后重试。',
@@ -17,6 +24,7 @@ export function classifyInstallDownloadIssue(text: string, connection = classify
   }
   // 这里只认下载时与官方清单核对的结果。本机路径、签名和执行前的复核失败仍走原来的安全提示。
   if (text.includes(installDownloadMessages['content-mismatch'])
+    || text.includes('DeepSeek Harness 官方安装包校验失败，已停止安装')
     || /\bEINTEGRITY\b|integrity checksum failed|安装包 SHA-256 校验失败|下载的文件未通过校验|下载的 Node\.js 压缩包与官方校验值不一致|SHA-512 与(?:官方源|发布元数据)不一致|包名、版本或 SHA-512 完整性元数据无效/i.test(text)) {
     return 'content-mismatch'
   }
