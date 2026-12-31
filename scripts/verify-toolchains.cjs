@@ -46,7 +46,7 @@ const AUDITED_ORCA_PATCH_KEYS = [
   'ssh2@1.17.0',
   'tar@8.2.2',
   'vitest@5.1.2',
-  'ws@8.23.2',
+  'ws@8.23.4',
 ]
 
 function sha256File(filePath) {
