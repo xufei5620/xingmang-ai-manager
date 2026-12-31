@@ -135,6 +135,8 @@ interface LiveRound {
   deniedCheck?: string
   /** 对话那边最后说的：工具关掉了没有。还没说的没有这一项。 */
   toolClosed?: boolean
+  /** 叫停时对话回报未转发或余额不足，这一轮不提示重复扣费。 */
+  chargeRuledOut?: boolean
   /** 客户点了停止。停止跟放行排在同一队里，放行正在留原样的那条命令时，不能等排到了才知道。 */
   stopRequested?: boolean
 }
@@ -656,12 +658,19 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     const sent = await sending.result
     await enqueue(team.teamworkId, async () => {
       if (round.state !== 'sending') {
-        // 失败事件、客户点停止都可能早于最终回执。只更正原来那张失败卡，不重跑失败处理，更不能盖掉下一轮。
+        // 失败事件、客户点停止都可能早于最终回执。只更正原来那一轮，不重跑失败处理，更不能盖掉下一轮。
         if (sent.outcome === 'accepted' || teams.get(team.teamworkId) !== team || !isCurrent(lease)) return
         if (round.taskId !== null) {
           const task = taskOf(team, round.taskId)
-          if (sent.outcome !== 'unknown' || round.state !== 'failed' || task?.status !== 'interrupted' || !task.interruption) return
+          if (!task?.interruption) return
           if (team.rounds.filter((item) => item.taskId === round.taskId).at(-1) !== round) return
+          if (sent.outcome === 'not-sent' && round.state === 'unconfirmed' && task.status === 'stopped') {
+            round.state = 'stopped'
+            task.interruption = null
+            await commit(team)
+            return
+          }
+          if (sent.outcome !== 'unknown' || round.state !== 'failed' || task.status !== 'interrupted') return
           round.state = 'unconfirmed'
           // 沿用失败原因和充值入口。不能确定没做过时，只允许客户核对后接着做。
           task.interruption = { ...task.interruption, hasProgress: true, unconfirmed: true }
@@ -1039,8 +1048,9 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
 
   async function startWork(team: StoredTeamwork, task: StoredTask, whenLost: LaunchInput['whenLost'] = 'use-new'): Promise<void> {
     const purpose = task.next
-    // 能接回对话不代表它收到了原任务，尤其是余额不足和没拿到回执的那一轮。
-    const includeAssignment = task.interruption?.kind === 'insufficient-balance' || task.interruption?.unconfirmed === true
+    // 整组手动停止时只是不知道上次的结果，接回同一个对话照旧续做。发送失败或重启后没拿到回执才补交原任务。
+    const includeAssignment = task.interruption?.kind === 'insufficient-balance'
+      || task.interruption?.unconfirmed === true && (task.status === 'interrupted' || task.interruption.kind === 'app-restarted')
     if (purpose !== 'continue') {
       task.partialText = undefined
       task.lastText = ''
@@ -1730,6 +1740,7 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
       if (live?.round.roundId !== roundId) continue
       live.toolClosed = toolClosed
       // 工具没关掉时，「还没看到转发」不能排除它随后发出请求。
+      if (event.type === 'round-failed' && (event.failure === 'insufficient-balance' || toolClosed && event.requestSent === false)) live.chargeRuledOut = true
       if (live.round.purpose === 'plan' && event.type === 'round-failed' && toolClosed && event.requestSent === false) live.round.requestSent = false
     }
     const entry = unclosed.get(sessionId)
@@ -1934,11 +1945,16 @@ export function createTeamworkService(options: TeamworkServiceOptions): Teamwork
     }
     for (const task of activeTasks(team)) {
       if (finishedStatuses.has(task.status) || task.status === 'waiting' || task.status === 'needs-decision' || task.status === 'interrupted') continue
-      const sent = running.some(({ round }) => round.taskId === task.plan.taskId)
-      if (task.phase === 'work' && sent) task.next = 'continue'
+      const live = running.find(({ round }) => round.taskId === task.plan.taskId)
+      if (task.phase === 'work' && live) task.next = 'continue'
       endRunningReview(task)
       task.status = 'stopped'
       task.interruption = null
+      // 只看这一轮。检查与执行可能用不同账号，停止工具也不能撤回已经转发的请求。
+      if (live && !live.text.trim() && !live.chargeRuledOut && usesBalance(team, live.round)) {
+        live.round.state = 'unconfirmed'
+        task.interruption = { kind: 'unknown-error', hasProgress: true, unconfirmed: true }
+      }
     }
     releaseLocks(team)
     closeSessions(team)

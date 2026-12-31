@@ -2760,6 +2760,115 @@ describe('teamwork interruptions', () => {
 describe('teamwork stop, restart and account change', () => {
   const never: FakeBehavior = () => undefined
 
+  it.each(['work', 'review'] as const)('warns before resuming unanswered balance %s after a group stop and restart', async (phase) => {
+    const world = create(behaveWell(plan({ title: '甲', provider: phase === 'review' ? 'grok' : 'claude' }), { [phase]: never }))
+    const { teamworkId } = await startWithChecks(world, true)
+    await happens(() => rounds(world, phase).length === 1)
+    const stopped = unwrap(await world.domain.stop({ teamworkId }))
+    expect(stopped.tasks[0]).toMatchObject({ status: 'stopped', phase, interruption: { mayHaveCharged: true } })
+    expect(stopped.entries.at(-1)).toMatchObject({ kind: 'notice', text: expect.stringMatching(/「甲」.*可能.*扣费/) })
+    expect(rounds(world, phase)).toHaveLength(1)
+    await world.service.dispose()
+
+    const reopened = create(behaveWell(null))
+    const restored = await current(reopened)
+    expect(restored.tasks[0].interruption?.mayHaveCharged).toBe(true)
+    expect(reopened.turns).toHaveLength(0)
+    unwrap(await reopened.domain.resume({ teamworkId, revision: restored.revision }))
+    const done = await until(reopened, ({ status }) => status === 'completed')
+    expect(rounds(reopened, phase)).toHaveLength(1)
+    expect(done.tasks[0].interruption).toBeNull()
+    expect(done.entries).not.toContainEqual(expect.objectContaining({ text: expect.stringContaining('扣费') }))
+  })
+
+  it.each(['official-account', 'customer-own-credential'] as const)('does not warn for an unanswered %s check stopped with the team', async (billingSource) => {
+    const world = create(behaveWell(plan({ provider: 'claude' }), { review: never }))
+    world.control.providers = providers.map((provider) => provider.providerId === 'deepseek' ? { ...provider, billingSource } : provider)
+    const { teamworkId } = await startWithChecks(world, true)
+    await happens(() => rounds(world, 'review').length === 1)
+    expect(rounds(world, 'review')[0].providerId).toBe('deepseek')
+    const stopped = unwrap(await world.domain.stop({ teamworkId }))
+    expect(stopped.tasks[0].interruption).toBeNull()
+    expect(stopped.entries).not.toContainEqual(expect.objectContaining({ text: expect.stringContaining('扣费') }))
+  })
+
+  it.each([
+    ['tool-exited', true, true],
+    ['tool-exited', false, false],
+    ['insufficient-balance', true, false],
+  ] as const)('uses the final %s receipt (sent %s) while stopping unanswered work', async (failure, requestSent, warn) => {
+    const world = create(behaveWell(plan({}), { work: never }))
+    const { teamworkId } = await start(world)
+    await happens(() => rounds(world, 'work').length === 1)
+    const { sessionId, roundId } = rounds(world, 'work')[0]
+    world.port.stop = async () => {
+      world.emit({ type: 'round-failed', sessionId, roundId, failure, requestSent, hasProgress: false, toolClosed: true })
+      return { toolClosed: true }
+    }
+    const stopped = unwrap(await world.domain.stop({ teamworkId }))
+    expect(stopped.tasks[0].interruption?.mayHaveCharged === true).toBe(warn)
+  })
+
+  it('clears the warning if a pending send is confirmed unsent after the group stop', async () => {
+    const world = create(behaveWell(plan({})))
+    const { teamworkId, revision } = await prepare(world)
+    const receipt = gate()
+    world.control.send = async () => {
+      await receipt.pass()
+      return { outcome: 'not-sent', failure: 'tool-exited' }
+    }
+    unwrap(await world.domain.start({ teamworkId, revision }))
+    await receipt.reached
+    const stopped = unwrap(await world.domain.stop({ teamworkId }))
+    receipt.open()
+    expect(stopped.tasks[0].interruption?.mayHaveCharged).toBe(true)
+    const updated = await until(world, (snapshot) => snapshot.revision > stopped.revision)
+    expect(updated.tasks[0]).toMatchObject({ status: 'stopped', interruption: null })
+    expect(updated.entries).not.toContainEqual(expect.objectContaining({ text: expect.stringContaining('扣费') }))
+    expect(rounds(world, 'work')).toHaveLength(0)
+  })
+
+  it('keeps the unanswered round charge source when the provider list changes and an older refusal arrives', async () => {
+    const world = create(behaveWell(plan({}), { work: never }))
+    const { teamworkId, revision } = await prepare(world)
+    const receipt = gate()
+    world.control.send = async () => {
+      await receipt.pass()
+      return { outcome: 'not-sent', failure: 'tool-exited' }
+    }
+    unwrap(await world.domain.start({ teamworkId, revision }))
+    await receipt.reached
+    const first = unwrap(await world.domain.stop({ teamworkId }))
+    world.control.send = null
+    unwrap(await world.domain.resume({ teamworkId, revision: first.revision }))
+    await happens(() => rounds(world, 'work').length === 1)
+    const second = unwrap(await world.domain.stop({ teamworkId }))
+    world.control.providers = providers.map((provider) => ({ ...provider, billingSource: 'official-account' }))
+    await world.service.reviewRunner.listReviewers(teamworkId)
+    receipt.open()
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    await world.service.dispose()
+    expect(await current(world)).toMatchObject({ revision: second.revision, tasks: [{ interruption: { mayHaveCharged: true } }] })
+    expect(rounds(world, 'work')).toHaveLength(1)
+  })
+
+  it('does not warn for unanswered work while the tool is still opening', async () => {
+    const world = create(behaveWell(plan({})))
+    const { teamworkId, revision } = await prepare(world)
+    const opening = gate()
+    const open = world.port.openSession
+    world.port.openSession = async (input) => {
+      await opening.pass()
+      return open(input)
+    }
+    unwrap(await world.domain.start({ teamworkId, revision }))
+    await opening.reached
+    const stopped = unwrap(await world.domain.stop({ teamworkId }))
+    opening.open()
+    expect(stopped.tasks[0].interruption).toBeNull()
+    expect(rounds(world, 'work')).toHaveLength(0)
+  })
+
   it('does not resume a later stop from an earlier header even if both show stopped', async () => {
     const world = create(behaveWell(plan({}), { work: never }))
     const { teamworkId } = await start(world)
