@@ -438,6 +438,8 @@ describe('ui-services bootstrap host', () => {
   it('reports the same live home and background work to the account bridge and quit prompt', async () => {
     let api!: AccountDomainService
     const background = [{ label: '多 AI 分工', count: 2, mayCost: true }, { label: '邮件汇报', count: 1, mayCost: false }]
+    let installing = false
+    const install = { label: '首页工具安装', count: 1, mayCost: false }
     const billing = createFakeAccountClient()
     const client = {
       ...billing,
@@ -460,7 +462,8 @@ describe('ui-services bootstrap host', () => {
       domains: {} as NonNullable<UiServicesHostOptions['domains']>,
       createDomains: () => ({
         beginQuiesce() {}, quiesced: async () => undefined, onAccountChanged() {}, onTransitionSettled() {}, onOnline() {}, onHomeProviders() {}, onToolNotice() {}, onResumed() {}, onRendererReleased() {},
-        activeWork: () => background, prepareToQuit: async () => undefined, resumeAfterAbortedQuit() {}, dispose() {},
+        activeWork: reason => reason === 'account-change' && installing ? [install, ...background] : background,
+        prepareToQuit: async () => undefined, resumeAfterAbortedQuit() {}, dispose() {},
       }),
     })
     try {
@@ -469,6 +472,9 @@ describe('ui-services bootstrap host', () => {
       expect(await api.getSession()).toMatchObject({ ok: true, data: { runningWork: host.activeWork() } })
       background.length = 0
       expect(await api.getSession()).toMatchObject({ ok: true, data: { runningWork: [home] } })
+      installing = true
+      expect(await api.getSession()).toMatchObject({ ok: true, data: { runningWork: [home, install] } })
+      expect(host.activeWork()).toEqual([home])
     } finally { host.dispose() }
   })
 

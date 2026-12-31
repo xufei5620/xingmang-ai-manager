@@ -5,7 +5,7 @@ import fc from 'fast-check'
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { switchAccountSource } from '../account-source-switch'
 import type { AccountToolSetup, ToolSetupState } from '../account-tool-setup-service'
-import { createAccountWorkGate } from '../account-work-gate'
+import { createAccountWorkGate, type QueuedAccountWork } from '../account-work-gate'
 import type { ActiveProviderId } from '../catalog'
 import { macosFolderAccessHintLines } from '../cli-exit-hint'
 import { providerRoots, removeTemporaryHomes, temporaryHome } from '../config-files.test-support'
@@ -157,6 +157,83 @@ function createCheckedInstallFixture(reads: Pick<InstallAccountCheckDependencies
 afterEach(() => {
   vi.useRealTimers()
   vi.restoreAllMocks()
+})
+
+describe('DeepSeek command line installation during an account change', () => {
+  it('stops a pending account check before a late approval can start the download', async () => {
+    const approval = deferred<void>()
+    const gate = createAccountWorkGate({ assertReady() {}, revision: () => 1 })
+    const app = createFixture({}, undefined, { beginAccountWork: gate.queue })
+    onTestFinished(() => app.service.dispose())
+    app.assertInstallAccount.mockReturnValueOnce(approval.promise)
+    await app.ready()
+    expect(await app.service.install({ toolIds: ['deepseek'] })).toMatchObject({ ok: true })
+    expect(app.assertInstallAccount).toHaveBeenCalledOnce()
+    expect(app.service.accountBoundCount()).toBe(1)
+    gate.abortQueued()
+    approval.resolve()
+    await vi.waitFor(() => expect(app.service.activeCount()).toBe(0))
+    expect(app.installHarness).not.toHaveBeenCalled()
+    expect(app.notices()).toEqual([])
+  })
+
+  it('warns about the running download and releases the account before machine cleanup finishes', async () => {
+    const cleanup = deferred<void>()
+    const gate = createAccountWorkGate({ assertReady() {}, revision: () => 1 })
+    const finished = vi.fn()
+    const app = createFixture({}, undefined, { beginAccountWork: gate.queue, onInstallFinished: finished })
+    onTestFinished(() => { cleanup.resolve(); app.service.dispose() })
+    app.installHarness.mockImplementation((work: QueuedAccountWork, target: RendererMessageTarget) => work.run(async () => {
+      target.send('harness:install-progress', { phase: 'downloading', percent: 20 })
+      await cleanup.promise
+      work.signal.throwIfAborted()
+    }))
+    await app.ready()
+    expect(await app.service.install({ toolIds: ['deepseek'] })).toMatchObject({ ok: true })
+    await vi.waitFor(async () => expect(await app.statusOf('deepseek')).toMatchObject({ kind: 'running', step: 'download' }))
+    expect.soft([app.service.activeCount(), app.service.accountBoundCount()]).toEqual([1, 1])
+    const work: QueuedAccountWork = app.installHarness.mock.calls[0][0]
+    expect(work.signal.aborted).toBe(false)
+    gate.abortQueued()
+    expect.soft(work.signal.aborted).toBe(true)
+    const idle = vi.fn()
+    void gate.whenIdle().then(idle)
+    await new Promise<void>(resolve => setImmediate(resolve))
+    expect.soft(idle).toHaveBeenCalledOnce()
+    app.switchUser()
+    cleanup.resolve()
+    await vi.waitFor(() => expect(app.service.activeCount()).toBe(0))
+    expect(app.service.accountBoundCount()).toBe(0)
+    expect(app.notices()).toEqual([])
+    expect(finished).not.toHaveBeenCalled()
+    expect(await app.statusOf('deepseek')).toEqual({ kind: 'not-installed' })
+  })
+
+  it('cancels only the account-bound download on expiry and discards its late failure', async () => {
+    const download = deferred<void>()
+    const other = deferred<void>()
+    const gate = createAccountWorkGate({ assertReady() {}, revision: () => 1 })
+    const finished = vi.fn()
+    const app = createFixture({ 'cli:install': () => other.promise }, undefined, { beginAccountWork: gate.queue, onInstallFinished: finished })
+    onTestFinished(() => { download.resolve(); other.resolve(); app.service.dispose() })
+    app.installHarness.mockReturnValueOnce(download.promise)
+    await app.ready()
+    expect(await app.service.install({ toolIds: ['deepseek', 'codex'] })).toMatchObject({ ok: true })
+    await vi.waitFor(() => expect(app.installHarness).toHaveBeenCalledOnce())
+    expect([app.service.activeCount(), app.service.accountBoundCount()]).toEqual([2, 1])
+    // 登录在后台过期，不经过主动切换的 abortQueued。
+    app.switchUser()
+    expect(app.installHarness.mock.calls[0][0].signal.aborted).toBe(true)
+    download.reject(new Error('上一次安装的失败'))
+    await vi.waitFor(() => expect(app.service.activeCount()).toBe(1))
+    expect(app.service.accountBoundCount()).toBe(0)
+    expect(finished).not.toHaveBeenCalled()
+    expect(app.notices()).toEqual([])
+    expect(await app.statusOf('deepseek')).toEqual({ kind: 'not-installed' })
+    other.resolve()
+    await vi.waitFor(() => expect(app.service.activeCount()).toBe(0))
+    expect(finished).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ name: 'Codex', succeeded: true }))
+  })
 })
 
 describe('DeepSeek desktop changes', () => {

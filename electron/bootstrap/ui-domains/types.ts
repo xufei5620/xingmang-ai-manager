@@ -162,9 +162,11 @@ export interface UiDomainActiveWork {
   readonly mayCost: boolean
   /**
    * `count` 里有几项不随账号停：换账号、退出登录以后照样做完，例如装到一半的工具。
-   * 不写就是全都会停。只管换账号、退出登录那两句提示，关掉软件时一样都会断。
+   * 其余的默认都会停。只管换账号、退出登录那两句提示，关掉软件时一样都会断。
    */
   readonly keepsRunning?: number
+  /** 首页改选过工具时，先前的安装可能在后台继续，不能保证全部停下。 */
+  readonly mayStop?: true
   /** 客户写好的消息，不是在做的任务：`unsent` 退出就没了；`maybe-sent` 可能已经发出，不能叫他重发。 */
   readonly message?: 'unsent' | 'maybe-sent'
   /** 客户做好了、还没存上的东西，退出就没了。`label` 是它叫什么，例如「画布」。 */
@@ -194,7 +196,8 @@ export interface UiDomainRuntime<TService> {
   toolNoticed?(): void
   /** 缩到托盘久了，界面进程关掉了。主进程的活照常做。 */
   rendererReleased?(): void
-  activeWork?(): readonly UiDomainActiveWork[]
+  /** 只有切换账号和退出登录才传这个用途。退出软件时，安装队列会单独确认。 */
+  activeWork?(reason?: 'account-change'): readonly UiDomainActiveWork[]
   /** 应用中心要显示的：在做的、等客户点头的、出了什么错。只报当前账号的，从内存里拿，马上就回。 */
   appActivity?(): AppActivity
   /** 要出现在消息中心的：做完的、没做成的、等客户处理的。领域编号要先写进 `MessageSource`。 */

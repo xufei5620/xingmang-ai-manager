@@ -49,7 +49,7 @@ export interface UiDomainsHost {
   onToolNotice(): void
   onResumed(): void
   onRendererReleased(): void
-  activeWork(): readonly UiDomainActiveWork[]
+  activeWork(reason?: 'account-change'): readonly UiDomainActiveWork[]
   prepareToQuit(quit?: UiDomainQuit): Promise<void>
   /**
    * 准备退出以后又没退成。每个领域等自己停完、账号换完、对话也放开了才接着干活，
@@ -312,10 +312,10 @@ export function createUiDomainsHost(options: UiDomainsHostOptions): UiDomainsHos
     onRendererReleased() {
       if (!disposed) forEachRuntime('renderer-released', (runtime) => runtime.rendererReleased?.())
     },
-    activeWork() {
+    activeWork(reason) {
       const work: UiDomainActiveWork[] = []
       if (!disposed) forEachRuntime('active-work', (runtime) => {
-        work.push(...(runtime.activeWork?.() ?? []).filter(({ count }) => count > 0))
+        work.push(...(runtime.activeWork?.(reason) ?? []).filter(({ count }) => count > 0))
       })
       return work
     },

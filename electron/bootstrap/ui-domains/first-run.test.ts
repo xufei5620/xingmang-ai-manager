@@ -36,6 +36,7 @@ function createFixture(platform: NodeJS.Platform = 'linux', windowsExecutionMode
     offline: false,
     ready: false,
     sent: [] as string[],
+    sending: Promise.resolve(),
     events: [] as FirstRunDomainEvent[],
     toolListeners: new Set<() => void>(),
     installs: [] as Array<{ stop: ReturnType<typeof vi.fn>; finish(): void }>,
@@ -70,6 +71,7 @@ function createFixture(platform: NodeJS.Platform = 'linux', windowsExecutionMode
       createConversation: async () => ({ ok: true, data: { conversationId: 'chat-1' } }),
       submitTurn: async (input) => {
         world.sent.push(input.clientRequestId)
+        await world.sending
         return { outcome: 'accepted', turnId: 'turn-1' }
       },
     },
@@ -237,6 +239,23 @@ describe('first run runtime', () => {
     }
   })
 
+  it('reports a home install only for account changes and drops it once the installer stops', async () => {
+    const { world, host, state, close } = createFixture()
+    try {
+      await state()
+      await until(() => expect(world.installs).toHaveLength(1))
+      expect(host.activeWork()).toEqual([])
+      expect(host.activeWork('account-change')).toEqual([{ label: '首页工具安装', count: 1, mayCost: false, mayStop: true }])
+      expect(world.installs[0].stop).not.toHaveBeenCalled()
+      host.beginQuiesce()
+      await host.quiesced()
+      expect(world.installs[0].stop).toHaveBeenCalledOnce()
+      expect(host.activeWork('account-change')).toEqual([])
+    } finally {
+      await close()
+    }
+  })
+
   it.each(['unavailable', 'rejected'] as const)('restores retry if the new check is %s after the home catalog recovered', async outcome => {
     const { world, host, state, call, close, start, release } = recoveryFixture()
     try {
@@ -258,6 +277,28 @@ describe('first run runtime', () => {
       expect(reads).toHaveBeenCalledTimes(2)
       expect(world.installs).toHaveLength(0)
     } finally {
+      await close()
+    }
+  })
+
+  it('reports the first message in flight without its text and clears it on acceptance', async () => {
+    const { world, host, state, call, close } = createFixture()
+    let accept!: () => void
+    world.sending = new Promise<void>(resolve => { accept = resolve })
+    try {
+      await state()
+      await until(() => expect(world.installs).toHaveLength(1))
+      expect(await call('enqueuePendingSend', { text: '我的第一句话', modelId: 'm', permissionMode: 'ask' })).toMatchObject({ ok: true })
+      world.installs[0].finish()
+      await until(() => expect(world.sent).toHaveLength(1))
+      expect(host.activeWork('account-change')).toEqual([{ label: '待发送消息', count: 1, mayCost: false, message: 'maybe-sent' }])
+      expect(host.activeWork()).toEqual(host.activeWork('account-change'))
+      accept()
+      await until(async () => expect((await state()).pendingSend.phase).toBe('dispatched'))
+      expect(host.activeWork('account-change')).toEqual([])
+      expect(world.sent).toHaveLength(1)
+    } finally {
+      accept()
       await close()
     }
   })

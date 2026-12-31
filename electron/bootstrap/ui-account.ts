@@ -85,11 +85,18 @@ export function createUiAccountHost(options: UiAccountHostOptions): UiAccountHos
         if (startup?.gate.pending()) await startup.gate.released
         const result = await service.getSession()
         if (!result.ok || !result.data.authenticated || !activeWork) return result
-        // 草稿和未保存的画布各有确认。任务只给固定类别、数量和费用提示，不转发领域自己的数据。
-        const runningWork = activeWork()
-          .filter((work) => work.count > 0 && !work.message && (!work.unsaved || countUnsavedWorks([work]) > 0))
-          .map(({ label, count, mayCost, keepsRunning, unsaved }) => ({ label, count, mayCost, ...(keepsRunning ? { keepsRunning } : {}), ...(unsaved ? { unsaved } : {}) }))
-        return accountOk({ ...result.data, runningWork })
+        // 消息有没有发出去还说不准，不能当成换账号就能停下的任务。只报条数，不带原文。
+        const work = activeWork()
+        const unconfirmedMessageCount = work.reduce((total, item) => item.message === 'maybe-sent' ? total + item.count : total, 0)
+        const runningWork = work
+          .filter(item => item.count > 0 && !item.message && (!item.unsaved || countUnsavedWorks([item]) > 0))
+          .map(({ label, count, mayCost, keepsRunning, unsaved, mayStop }) => ({
+            label, count, mayCost,
+            ...(keepsRunning ? { keepsRunning } : {}),
+            ...(unsaved ? { unsaved } : {}),
+            ...(mayStop ? { mayStop } : {}),
+          }))
+        return accountOk({ ...result.data, runningWork, ...(unconfirmedMessageCount > 0 ? { unconfirmedMessageCount } : {}) })
       },
       login: clearsSkillSecrets(async (input) => withLoginProblem(await service.login(input))),
       submitTwoFactorCode: clearsSkillSecrets(async (input) => withLoginProblem(await service.submitTwoFactorCode(input))),

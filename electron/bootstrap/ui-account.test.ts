@@ -61,11 +61,29 @@ function createFixture(startup?: UiAccountHostOptions['startup'], supportsRememb
 }
 
 describe('1.0 account host', () => {
+  it('counts possibly sent messages separately without revealing drafts or telling the next account', async () => {
+    const work = [
+      { label: 'private label', count: 1, mayCost: false, message: 'maybe-sent' as const, text: 'private text' },
+      { label: '草稿', count: 2, mayCost: false, message: 'unsent' as const },
+    ]
+    const { host } = createFixture(undefined, false, 'xm-account', () => work)
+    const first = await host.service.getSession()
+    expect(first).toMatchObject({ ok: true, data: { runningWork: [], unconfirmedMessageCount: 1 } })
+    expect(JSON.stringify(first)).not.toMatch(/private|maybe-sent|unsent|草稿/)
+    const message = work.shift()!
+    expect(await host.service.getSession()).not.toHaveProperty('data.unconfirmedMessageCount')
+    work.push(message)
+    await host.service.logout()
+    expect(await host.service.getSession()).not.toHaveProperty('data.unconfirmedMessageCount')
+    host.dispose()
+  })
+
   it('reads current running work for account changes without returning drafts, task details or stopped work', async () => {
     const work = [
       { label: '多 AI 分工', count: 2, mayCost: true, title: 'private task' },
       { label: '邮件汇报', count: 1, mayCost: false },
       { label: '安装', count: 2, mayCost: false, keepsRunning: 2 },
+      { label: '首页工具安装', count: 1, mayCost: false, mayStop: true as const },
       { label: '画布', count: 1, mayCost: false, unsaved: true as const },
       unsavedWorks(3, 1),
       { label: '消息', count: 1, mayCost: true, message: 'maybe-sent' as const },
@@ -77,6 +95,7 @@ describe('1.0 account host', () => {
       { label: '多 AI 分工', count: 2, mayCost: true },
       { label: '邮件汇报', count: 1, mayCost: false },
       { label: '安装', count: 2, mayCost: false, keepsRunning: 2 },
+      { label: '首页工具安装', count: 1, mayCost: false, mayStop: true },
       { label: '生成好的作品', count: 3, mayCost: false, unsaved: true, keepsRunning: 1 },
     ])
     work.length = 0

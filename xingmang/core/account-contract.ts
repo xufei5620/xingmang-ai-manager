@@ -101,8 +101,19 @@ export interface AccountPendingTwoFactorState {
  */
 export interface AccountSessionSnapshot {
   readonly authenticated: boolean
-  /** 退出、切换前用 getSession 现查。只含任务类别和数量，不传任务内容。旧宿主无此字段。`keepsRunning` 是其中照样做完的几项。`unsaved` 不是任务，是做好了还没存进素材文件夹的作品。 */
-  readonly runningWork?: readonly { readonly label: string; readonly count: number; readonly mayCost: boolean; readonly keepsRunning?: number; readonly unsaved?: true }[]
+  /** 退出、切换前用 getSession 现查。只含任务类别和数量，不传任务内容。旧宿主无此字段。`keepsRunning` 是其中照样做完的几项。 */
+  readonly runningWork?: readonly {
+    readonly label: string
+    readonly count: number
+    readonly mayCost: boolean
+    readonly keepsRunning?: number
+    /** 已经做好、还没存进素材文件夹的作品，单独提醒。 */
+    readonly unsaved?: true
+    /** 首页正在装的工具，换账号可能中断安装。 */
+    readonly mayStop?: true
+  }[]
+  /** 换账号前要先看一眼对话的消息条数，可能已经发出。没有时不带。 */
+  readonly unconfirmedMessageCount?: number
   readonly sessionRevision: number
   readonly lease: UiAccountLease | null
   readonly account: AccountBasicProfile | null

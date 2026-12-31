@@ -21,7 +21,7 @@ import { createInstallFailureObserver } from '../../usage-stats'
 import { resolveSharedElevatedInstallPrompt } from '../elevated-install-prompt'
 import { buildInstallNotice } from '../install-notice'
 import { closeToolInstalls, readInstallDiskSpace, resolveToolInstalls } from '../tool-installs'
-import type { UiDomainEnvironment, UiDomainRuntime } from './types'
+import type { UiDomainActiveWork, UiDomainEnvironment, UiDomainRuntime } from './types'
 
 /** 从对话服务和工具密钥那两边借的几样，由 createRegisteredFirstRunRuntime 接好。 */
 export interface FirstRunPorts {
@@ -299,10 +299,16 @@ export function createFirstRunRuntime(environment: UiDomainEnvironment, ports: F
     homeProviders(reached) {
       void checkRecovery(reached).catch((error: unknown) => runtimeLog.exception('main', 'first_run.refresh_failed', error))
     },
-    // 正在装的由安装队列那一问管，这里再报就要连问两次。
-    activeWork() {
+    activeWork(reason) {
+      const work: UiDomainActiveWork[] = []
+      // 退出软件有安装队列那一问，换账号没有。另一页发起的安装由那一页自己报。
+      if (reason === 'account-change') {
+        const count = [...installToolIds.values()].filter(id => installs.current(id)?.page === 'home').length
+        if (count) work.push({ label: '首页工具安装', count, mayCost: false, mayStop: true })
+      }
       const message = host.pendingMessage()
-      return message ? [{ label: '待发送消息', count: 1, mayCost: false, message }] : []
+      if (message) work.push({ label: '待发送消息', count: 1, mayCost: false, message })
+      return work
     },
     async prepareToQuit() {
       await Promise.all([upgradeNotice.whenSaved(), unsent.flush(), closeToolInstalls(installs)])

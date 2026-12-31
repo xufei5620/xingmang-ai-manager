@@ -579,11 +579,11 @@ export function createUiServicesHost(options: UiServicesHostOptions): UiServices
     },
   }
 
-  const account = options.account ? createUiAccountHost({ ...options.account, activeWork }) : null
+  const account = options.account ? createUiAccountHost({ ...options.account, activeWork: () => activeWork('account-change') }) : null
   const chat = options.chat ?? null
-  function activeWork(): readonly UiDomainActiveWork[] {
+  function activeWork(reason?: 'account-change'): readonly UiDomainActiveWork[] {
     const replying = chat?.getActiveTurnCount() ?? 0
-    return [...(replying > 0 ? [{ label: '对话', count: replying, mayCost: true }] : []), ...(domains?.activeWork() ?? [])]
+    return [...(replying > 0 ? [{ label: '对话', count: replying, mayCost: true }] : []), ...(domains?.activeWork(reason) ?? [])]
   }
 
   // Only the main window's public index belongs in the sidebar. Its store
