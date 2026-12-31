@@ -85,7 +85,7 @@ interface FirstRunHomeOptions extends Pick<PendingControlOptions, 'notify' | 'on
 /** 第一次打开这一段在首页的样子。`firstRun` 没接通、还没读到时是 null，首页照平常那样用。 */
 export function useFirstRunHome(options: FirstRunHomeOptions): FirstRunHome | null {
   const { firstRun, deviceNotices, chat, chatState, balance, notify, owner, installAccount } = options
-  const { snapshot, canRetry } = useFirstRunSnapshot(firstRun, owner, balance)
+  const { snapshot, canRetry } = useFirstRunSnapshot(firstRun, owner, balance, chat)
   const latest = useRef({ options, snapshot })
   latest.current = { options, snapshot }
 

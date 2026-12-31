@@ -147,9 +147,10 @@ function openApp(computer: ReturnType<typeof createComputer>) {
     hostOptions: { externalShell: { openPath: vi.fn() }, observeOperation, remoteFeatures, installAccountCheck: { assertCanInstall } },
     launch: { hadPriorRun: computer.openedBefore, currentVersion: '1.0.0', installedRelease: { justUpdated: false, previousVersion: null } },
   } as unknown as UiDomainEnvironment
+  const listProviders = vi.fn(async () => [provider('dsh', 'DeepSeek', 'deepseek'), provider('codex', 'Codex', 'codex'), provider('claude', 'Claude Code', 'claude')])
   const home = createFirstRunRuntime(environment, {
     chat: {
-      listProviders: async () => [provider('dsh', 'DeepSeek', 'deepseek'), provider('codex', 'Codex', 'codex'), provider('claude', 'Claude Code', 'claude')],
+      listProviders,
       getProviderHistory: async () => ({ chosen: computer.chosen, newest: null }),
       whenReady: async () => undefined,
       saveDefaultProvider: async (_lease, id) => { computer.chosen = id },
@@ -214,7 +215,7 @@ function openApp(computer: ReturnType<typeof createComputer>) {
     return seen
   }
   const told = () => notifyWhenAway.mock.calls.map(([{ title }]) => title)
-  return { home, agents, installs, systemService, onHome, onHomeOther, setOnline, onAgents, detected, watchAgents, told, observeOperation, remoteFeatures, assertCanInstall, changeLogin, quit }
+  return { home, agents, installs, systemService, listProviders, onHome, onHomeOther, setOnline, onAgents, detected, watchAgents, told, observeOperation, remoteFeatures, assertCanInstall, changeLogin, quit }
 }
 
 describe('installing a tool while two pages show it', () => {
@@ -993,6 +994,44 @@ describe('installing a tool while two pages show it', () => {
     await vi.waitFor(async () => expect(await app.onHome()).toMatchObject({ phase: 'failed', failureKind: 'network' }))
     await vi.waitFor(async () => expect(await app.onAgents('codex')).toMatchObject({ kind: 'failed' }))
     await app.quit()
+  })
+
+  it('ignores a late missing Claude result from cancellation after the retry finished on the tools page', async () => {
+    const computer = createComputer()
+    computer.installed.add('deepseek')
+    computer.chosen = 'claude'
+    computer.openedBefore = true
+    const app = openApp(computer)
+    try {
+      expect(await app.onHome()).toMatchObject({ providerId: 'claude', phase: 'idle' })
+      await app.detected()
+      const agents = app.agents.service
+      await agents.install({ toolIds: ['claude'] })
+      await vi.waitFor(() => expect(app.installs).toHaveLength(1))
+      app.installs[0].target.send('cli:install-progress', { provider: 'claude', stage: 'download' })
+
+      // 取消时查到的确实是「未安装」，但这次读取比下一次安装还慢。
+      const missing = await app.listProviders()
+      let release!: () => void
+      app.listProviders.mockImplementationOnce(() => new Promise(resolve => { release = () => resolve(missing) }))
+      expect(await agents.cancelInstall({ toolId: 'claude' })).toMatchObject({ ok: true })
+      app.installs[0].fail(new Error('安装已取消'))
+      await vi.waitFor(async () => expect((await app.onAgents('claude'))?.kind).toBe('not-installed'))
+      expect(release).toBeDefined()
+      await agents.install({ toolIds: ['claude'] })
+      await vi.waitFor(() => expect(app.installs).toHaveLength(2))
+      app.installs[1].finish()
+      await vi.waitFor(async () => expect((await app.onAgents('claude'))?.kind).toBe('installed'))
+      await vi.waitFor(async () => expect((await app.onHome()).phase).toBe('ready'))
+
+      release()
+      await new Promise<void>(resolve => setImmediate(resolve))
+      expect(await app.onHome()).toMatchObject({ providerId: 'claude', phase: 'ready' })
+      expect((await app.onAgents('claude'))?.kind).toBe('installed')
+      expect(app.installs).toHaveLength(2)
+    } finally {
+      await app.quit()
+    }
   })
 
   it('drops the failure on the home page once the tools page has installed the same tool', async () => {

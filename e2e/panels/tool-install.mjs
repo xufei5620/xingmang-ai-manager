@@ -87,6 +87,13 @@ async function installFakeHost({ platform, payments }) {
     firstRunEvents.emit({ type: 'account-scope-reset' })
     return inOwnTask()
   }
+  // 安装进度和对话的工具名单分两路到。这里只发进度，名单已经能查到，通知还没到。
+  world.otherProgress = (id, phase) => {
+    if (phase === 'ready') installed[id] = true
+    const otherInstalls = phase === 'ready' || phase === 'cancelled' ? [] : [installState(id, phase, { step: 'download' })]
+    firstRun = { ...firstRun, otherInstalls }
+    firstRunEvents.emit({ type: 'other-installs-changed', sessionRevision: 1, otherInstalls })
+  }
   world.addDesktop = (id = 'codex-desktop') => { desktopTools.push([id, id]) }
   world.replaceKey = () => { ownKeySources.add('codex-desktop') }
   world.agentListeners = agentEvents.size
@@ -447,6 +454,30 @@ export default function register({ check, open, visit }) {
     await page.getByText('正在安装 Codex').waitFor()
     assert.deepEqual(await calls(page), [['install', { providerId: 'codex' }]])
   }))
+
+  check('home rechecks Claude after a quick retry on the tools page without losing the draft', shared => withHost(shared, async page => {
+    const box = page.getByRole('textbox').first()
+    await box.fill('保留我的草稿')
+    await page.getByRole('button', { name: '切换 AI，当前：DeepSeek' }).click()
+    await page.getByRole('menuitemradio', { name: /Claude Code/ }).click()
+    const missing = page.getByText('本机尚未安装 Claude Code')
+    await missing.waitFor()
+    await page.evaluate(() => window.world.otherProgress('claude', 'installing-tool'))
+    await page.getByText('正在安装 Claude Code').waitFor({ timeout: 3000 })
+    await page.evaluate(() => window.world.otherProgress('claude', 'cancelled'))
+    await missing.waitFor({ timeout: 3000 })
+    await nextPaint(page)
+    await page.evaluate(() => {
+      window.world.otherProgress('claude', 'installing-tool')
+      window.world.otherProgress('claude', 'ready')
+    })
+    await missing.waitFor({ state: 'detached', timeout: 3000 })
+    assert.equal(await box.inputValue(), '保留我的草稿')
+    assert.equal(await page.getByRole('button', { name: '开始', exact: true }).isEnabled(), true)
+    assert.deepEqual(await calls(page), [])
+    await page.getByRole('button', { name: 'AI 智能体' }).first().click()
+    await page.getByRole('article', { name: 'Claude Code', exact: true }).getByRole('button', { name: '在星芒里用' }).waitFor()
+  }, 'macos'))
 
   check('sending works again on the home page once the list lost in an outage has been read again', (shared) => withHost(shared, async (page) => {
     const box = page.getByRole('textbox').first()

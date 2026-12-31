@@ -298,6 +298,8 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
   let leaving = createRelease()
   // 每换一次就加一，之前读到一半的工具列表回来也不认。
   let loadEpoch = 0
+  // 取消和重装都会查名单。上一次查到的「没装」不能盖过重装后的核对。
+  let toolsRevision = 0
   // 每一家还没收尾的安装。叫停以后系统安装程序可能还在跑，同一家的下一次要等它做完，不能撞上去。
   const settling = new Map<string, Promise<void>>()
 
@@ -608,6 +610,7 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
   }
 
   async function reloadProviders(target: Session): Promise<void> {
+    toolsRevision += 1
     await options.whenChatReady()
     const providers = await options.listProviders(target.lease)
     if (session === target) target.providers = providers
@@ -1081,9 +1084,11 @@ export function createFirstRunService(options: FirstRunServiceOptions): FirstRun
 
   /** 重新读一遍工具和客户的选择。正在装的时候只认一件事：客户自己换了默认。 */
   async function refreshTools(target: Session): Promise<void> {
+    const revision = ++toolsRevision
+    const epoch = loadEpoch
     await options.whenChatReady()
     const [providers, profile] = await Promise.all([options.listProviders(target.lease), options.readProfile(target.lease)])
-    if (!isCurrent(target)) return
+    if (!isCurrent(target) || epoch !== loadEpoch || revision !== toolsRevision) return
     const resolution = resolveTool(profile, providers)
     const chosen = profile.explicitDefaultProviderId !== null && profile.explicitDefaultProviderId === resolution.effectiveProviderId
     if ((target.run || target.paused) && (!chosen || resolution.effectiveProviderId === target.resolution.effectiveProviderId)) return

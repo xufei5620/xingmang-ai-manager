@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import type { FirstRunDomainEvent, FirstRunDomainService, FirstRunSnapshot } from '../../../core/first-run-contract'
 import { readSendFailure } from '../../pages/first-run/pending-send'
 import type { UiDomainApi } from '../bridge'
+import type { ChatSession } from '../chat/chat-session'
 
 declare module '../bridge' {
   interface UiDomainApis { readonly firstRun: UiDomainApi<FirstRunDomainService> }
@@ -79,7 +80,7 @@ interface FirstRunView {
   readonly refusal: { id: string; amount: number | null } | null
 }
 
-export function useFirstRunSnapshot(firstRun: UiDomainApi<FirstRunDomainService> | undefined, owner: string | null, balance: string | null) {
+export function useFirstRunSnapshot(firstRun: UiDomainApi<FirstRunDomainService> | undefined, owner: string | null, balance: string | null, chat: ChatSession | null) {
   const amount = balance === null ? null : Number(balance)
   const latestAmount = useRef(amount)
   latestAmount.current = amount
@@ -87,7 +88,17 @@ export function useFirstRunSnapshot(firstRun: UiDomainApi<FirstRunDomainService>
   useEffect(() => {
     // 同一人续期会重读同一条消息。只记第一次被拒的余额，不把刚到账的金额当作起点。
     setView((previous) => owner && previous?.owner === owner ? { ...previous, snapshot: null } : null)
+    let last: FirstRunSnapshot | null = null
     return firstRun && watchFirstRun(firstRun, (snapshot) => {
+      // 别家安装结束和名单更新分两路到，连点时开始、结束可能在同一帧。取消也会撤下进度，只重查，不猜装好了。
+      const before = last
+      last = snapshot
+      if (chat && snapshot && before?.sessionRevision === snapshot.sessionRevision && before.otherInstalls !== snapshot.otherInstalls
+        && before.otherInstalls?.some(({ providerId }) => providerId !== snapshot.defaultTool.effectiveProviderId
+          && !snapshot.otherInstalls?.some(next => next.providerId === providerId)
+          && chat.getState().options.some(option => option.id === providerId && option.availability === 'not-installed'))) {
+        void chat.reloadCatalog()
+      }
       const pending = snapshot?.pendingSend
       const id = pending && readSendFailure(pending) === 'balance' ? pending.pendingSendId : null
       const atEvent = latestAmount.current
@@ -97,7 +108,7 @@ export function useFirstRunSnapshot(firstRun: UiDomainApi<FirstRunDomainService>
         refusal: !id ? null : previous?.refusal?.id === id ? previous.refusal : { id, amount: atEvent },
       }))
     })
-  }, [firstRun, owner])
+  }, [firstRun, owner, chat])
   const current = view?.owner === owner ? view : null
   const canRetry = !!current?.refusal && amount !== null && amount > (current.refusal.amount ?? 0)
   return { snapshot: current?.snapshot ?? null, canRetry }
