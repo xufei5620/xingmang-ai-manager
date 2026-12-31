@@ -9,6 +9,7 @@ import { StorageFolderSection } from '../../../pages/storage/StorageFolderSectio
 import { readResult } from '../../../pages/shared/read-result'
 import type { SettingsActionResult } from '../../../pages/settings/use-settings-action'
 import { Dialog } from '../../../ui/Dialog'
+import { readXingmangUiBridge } from '../../bridge'
 import { resolveProviderLogo } from '../../chat/provider-options'
 import { useLatestRequest } from '../../latest-request'
 import { useOpenActions } from '../../open-actions'
@@ -81,24 +82,44 @@ type DataSettingsProps = HostSettingsProps<DataDomains>
 
 function DataSettings(props: DataSettingsProps) {
   const { data, retry, change, savingPrivacy, adopt } = useSettings(props.domains.settings, props.showToast)
-  const snapshot = data.status === 'ready' ? data.value : null
+  const hasDeviceData = props.readyDomains.includes('deviceData')
+  const diagnostics = props.readyDomains.includes('diagnostics') ? props.domains.diagnostics : undefined
+  // 帮助页启动失败时入口仍在，沿用登录页的固定链接，不让搜索指向空行。
+  const windowLinks = !diagnostics && props.openFeatures.has('help') ? readXingmangUiBridge()?.window : undefined
+  const openWebsite = useOpenActions(diagnostics ?? props.domains.settings)
+  // 没接上设备数据也可能已经登录。只在两种页面需要区分时读本机登录快照。
+  const readSession = useCallback(() => props.account.getSession(), [props.account])
+  const checkSession = !hasDeviceData && !!(diagnostics || windowLinks)
+  const { data: session } = useLoaded(readSession, { enabled: checkSession })
+  const snapshot = data.status === 'ready' && !(checkSession && session.status === 'loading') ? data.value : null
   const reportsUnavailable = snapshot?.unavailable.includes('sendErrorReports')
   const usageUnavailable = snapshot?.unavailable.includes('shareUsageStatistics')
   useConfirmProblemNotice(props.intent?.kind === 'reporting-notice' && !!snapshot && !reportsUnavailable && !usageUnavailable && savingPrivacy.length === 0)
   if (!snapshot) return <SettingsState section="privacy" failure={data.status === 'failed' ? data.message : undefined} onRetry={retry} />
+  const signedIn = hasDeviceData || (session.status === 'ready' && session.value.authenticated)
+  function openDocument(link: 'terms' | 'privacy') {
+    const notify = (text: string) => props.showToast({ text })
+    if (diagnostics) void openWebsite(link, () => diagnostics.openLink({ link }), notify, '网页未能打开，请重试')
+    else if (windowLinks) void openWebsite(link, () => windowLinks.openLink({ target: link }), notify, '网页未能打开，请重试')
+  }
+
   const { sendErrorReports, shareUsageStatistics } = snapshot.settings
-  const privacy = { sendErrorReports, shareUsageStatistics, savingPrivacy, reportsUnavailable, usageUnavailable, onPrivacyChange: change }
+  const canOpenDocuments = signedIn && (diagnostics || windowLinks)
+  const privacy: PrivacyProps = {
+    sendErrorReports, shareUsageStatistics, savingPrivacy, reportsUnavailable, usageUnavailable, onPrivacyChange: change,
+    onOpenTerms: canOpenDocuments ? () => openDocument('terms') : undefined,
+    onOpenPolicy: canOpenDocuments ? () => openDocument('privacy') : props.openPrivacyPolicy,
+  }
   // 登录前连读取、订阅备份的组件也不挂载。
-  if (!props.readyDomains.includes('deviceData')) return <PrivacyPage {...privacy} onOpenPolicy={props.openPrivacyPolicy} />
+  if (!hasDeviceData) return <PrivacyPage {...privacy} />
   return <DeviceDataSettings {...props} privacy={privacy} adoptSettings={adopt} />
 }
 
-function DeviceDataSettings({ domains, readyDomains, platform, openFeatures, openSection, openPrivacyPolicy, showToast, privacy, adoptSettings }: DataSettingsProps & { privacy: PrivacyProps; adoptSettings: ReturnType<typeof useSettings>['adopt'] }) {
+function DeviceDataSettings({ domains, readyDomains, platform, openFeatures, openSection, showToast, privacy, adoptSettings }: DataSettingsProps & { privacy: PrivacyProps; adoptSettings: ReturnType<typeof useSettings>['adopt'] }) {
   const { deviceData } = domains
   const [showingLogs, setShowingLogs] = useState(false)
   const diagnostics = readyDomains.includes('diagnostics') ? domains.diagnostics : undefined
   const logsReady = diagnostics && openFeatures.has('help')
-  const openWebsite = useOpenActions(diagnostics ?? deviceData)
   const loadUsage = useCallback(() => deviceData.getStorageUsage(), [deviceData])
   const loadBackups = useCallback(() => deviceData.listBackups(), [deviceData])
   const usage = useLoaded<UiStorageUsage, string>(loadUsage)
@@ -156,10 +177,6 @@ function DeviceDataSettings({ domains, readyDomains, platform, openFeatures, ope
     setShowingLogs(false)
   }
 
-  function openDocument(link: 'terms' | 'privacy') {
-    if (diagnostics) void openWebsite(link, () => diagnostics.openLink({ link }), (text) => showToast({ text }), '网页未能打开，请重试')
-  }
-
   const page = (
     <DataPage
       transfer={transfer}
@@ -182,8 +199,6 @@ function DeviceDataSettings({ domains, readyDomains, platform, openFeatures, ope
       {...privacy}
       onCleanUp={cleanUp}
       onOpenLogs={openLogs}
-      onOpenTerms={diagnostics ? () => openDocument('terms') : undefined}
-      onOpenPolicy={diagnostics ? () => openDocument('privacy') : openPrivacyPolicy}
       backupHandlers={{ onRestore: restore, onBackUpNow: async () => toActionResult(await settle(() => deviceData.createBackup())) }}
     />
   )

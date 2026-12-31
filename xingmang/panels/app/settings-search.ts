@@ -31,6 +31,7 @@ const pageAliases: Partial<Record<SettingsSectionId, string>> = {
 
 const privacyControls = [
   row('隐私'), row('自动发送错误报告', '错误上报', 'sendErrorReports'), row('匿名使用统计', undefined, 'shareUsageStatistics'),
+  row('登录后的版本报告'),
 ]
 
 // 只收固定的设置名，不拿客户的对话、账号资料、文件名或订单做索引。子选项指向所属的控件，不代客户点它。
@@ -152,7 +153,12 @@ export function matchSettingTargets(features: OpenFeatures, query: string, unava
     const { label } = settingsSections[section]
     const privacyOnly = section === 'privacy' && !available('deviceData')
     const page = block(label, '.xm-settings-header h1', privacyOnly ? undefined : pageAliases[section])
-    const targets = privacyOnly ? [page, ...privacyControls, row('隐私政策')] : [page, ...items[section]]
+    const targets = privacyOnly ? [page, ...privacyControls] : [page, ...items[section]]
+    if (section === 'privacy') {
+      // 登录前的设置只开放本机几页。登录后两份文件共用一行，定位要用完整行名。
+      const terms = features.has('help') && available('diagnostics') && !(privacyOnly && only)
+      targets.push(terms ? row('用户协议和隐私政策', '查看用户协议 查看隐私政策') : row('隐私政策', '查看隐私政策'))
+    }
     if (section === 'usage') targets.push(...usageSearchOptions(available('supportsConversations')))
     for (const item of targets) {
       if (item.requires && !available(item.requires)) continue

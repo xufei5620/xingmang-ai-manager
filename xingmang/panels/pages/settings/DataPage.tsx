@@ -42,6 +42,8 @@ export interface PrivacyProps {
   savingPrivacy?: readonly ('sendErrorReports' | 'shareUsageStatistics')[]
   reportsUnavailable?: boolean
   usageUnavailable?: boolean
+  onOpenTerms?(): void
+  onOpenPolicy?(): void
   onPrivacyChange(change: { sendErrorReports?: boolean; shareUsageStatistics?: boolean }): void
 }
 
@@ -63,8 +65,6 @@ interface DataPageProps extends PrivacyProps {
   transfer?: DataTransfer
   /** 预览有本地正文，正式版沿用帮助页的两个固定链接。 */
   legalDocuments?: ReadonlyArray<LoginLegalDocument>
-  onOpenTerms?(): void
-  onOpenPolicy?(): void
   /** 一进来就开着的弹窗，例如从别处点“查看备份”过来。 */
   initialDialog?: DataDialog
   onCleanUp(): Promise<SettingsActionResult>
@@ -146,13 +146,24 @@ function PrivacyRows(props: PrivacyProps) {
   )
 }
 
-export function PrivacyPage({ onOpenPolicy, ...privacy }: PrivacyProps & { onOpenPolicy?(): void }) {
+function PolicyRow({ onOpenTerms, onOpenPolicy }: Pick<PrivacyProps, 'onOpenTerms' | 'onOpenPolicy'>) {
+  if (!onOpenPolicy) return null
+  if (!onOpenTerms) return <SettingsRow title="隐私政策"><Button aria-label="查看隐私政策" onClick={onOpenPolicy}>查看</Button></SettingsRow>
+  return (
+    <SettingsRow title="用户协议和隐私政策" className="wraps">
+      <Button onClick={onOpenTerms}>查看用户协议</Button>
+      <Button onClick={onOpenPolicy}>查看隐私政策</Button>
+    </SettingsRow>
+  )
+}
+
+export function PrivacyPage(privacy: PrivacyProps) {
   return (
     <SettingsPage section="privacy">
       <SettingsHeading>隐私</SettingsHeading>
       <SettingsCard>
         <PrivacyRows {...privacy} />
-        {onOpenPolicy && <SettingsRow title="隐私政策"><Button aria-label="查看隐私政策" onClick={onOpenPolicy}>查看</Button></SettingsRow>}
+        <PolicyRow {...privacy} />
       </SettingsCard>
     </SettingsPage>
   )
@@ -192,12 +203,7 @@ export function DataPage(props: DataPageProps) {
         <SettingsRow title="运行日志"><Button aria-label="查看运行日志" onClick={props.onOpenLogs}>查看</Button></SettingsRow>
         {legalDocuments?.length ? (
           <SettingsRow title="用户协议和隐私政策"><Button aria-label="查看用户协议和隐私政策" onClick={() => setDialog('legal')}>查看</Button></SettingsRow>
-        ) : props.onOpenPolicy && (
-          <SettingsRow title={props.onOpenTerms ? '用户协议和隐私政策' : '隐私政策'} className="wraps">
-            {props.onOpenTerms && <Button onClick={props.onOpenTerms}>查看用户协议</Button>}
-            <Button onClick={props.onOpenPolicy}>查看隐私政策</Button>
-          </SettingsRow>
-        )}
+        ) : <PolicyRow {...props} />}
       </SettingsCard>
       {dialog === 'backups' && <BackupDialog backups={props.backups} limit={props.backupLimit} {...props.backupHandlers} onClose={closeDialog} />}
       {transfer && dialog === 'export' && <ExportDialog parts={transfer.exportParts} state={transfer.exportState} {...transfer.exportHandlers} onClose={() => leaveTransfer()} />}

@@ -1,6 +1,63 @@
 import assert from 'node:assert/strict'
 
 export default function register({ check, open }) {
+  check('privacy search highlights the documents and report without opening or changing anything', async (page) => {
+    await open('首页6_搜索', '.xm-search')
+    const global = page.getByRole('combobox')
+    await global.fill('用户协议')
+    const option = page.getByRole('option', { name: /用户协议和隐私政策/ })
+    assert.equal(await option.count(), 1)
+    await option.click()
+    const dialog = page.getByRole('dialog', { name: '设置' })
+    const hit = dialog.locator('.settings-row.xm-setting-hit')
+    await hit.filter({ hasText: '用户协议和隐私政策' }).waitFor()
+    const local = dialog.getByPlaceholder('搜索设置')
+    for (const query of ['版本报告', '隐私政策']) {
+      await local.fill(query)
+      await local.press('Enter')
+      await hit.filter({ hasText: query }).waitFor()
+      assert.equal(await page.getByRole('dialog').count(), 1)
+      assert.equal(await dialog.getByRole('switch', { name: '自动发送错误报告' }).getAttribute('aria-checked'), 'true')
+      assert.equal(await dialog.getByRole('switch', { name: '匿名使用统计' }).getAttribute('aria-checked'), 'false')
+    }
+  })
+
+  check('privacy still opens both fixed links separately when device data is missing', async (page) => {
+    const [client] = await Promise.all([page.waitForRequest(/\/deps\/react-dom_client\.js(?:\?|$)/), open('首页')])
+    await page.evaluate(async (client) => {
+      const { default: ReactDom } = await import(client)
+      const { dataSettings } = await import('/xingmang/panels/host/settings/local/DataSettings.tsx')
+      const ok = (data) => ({ ok: true, data })
+      const calls = window.privacyCalls = []
+      const domains = {
+        settings: {
+          subscribe: () => () => {},
+          getSettings: async () => ok({ settings: { sendErrorReports: false, shareUsageStatistics: false }, unavailable: [] }),
+          updateSettings: async () => { calls.push('write') },
+        },
+        diagnostics: { openLink: async ({ link }) => { calls.push(link); return ok({ opened: true }) } },
+      }
+      const place = document.createElement('div')
+      place.id = 'privacy-test'
+      place.style.cssText = 'position: fixed; inset: 0; z-index: 9999; overflow: auto; background: white'
+      document.body.append(place)
+      ReactDom.createRoot(place).render(dataSettings.render({
+        domains, readyDomains: Object.keys(domains), openFeatures: new Set(['settings', 'help']),
+        account: { getSession: async () => ok({ authenticated: true }) },
+        openPrivacyPolicy: () => calls.push('fallback'),
+      }))
+    }, client.url())
+    const privacy = page.locator('#privacy-test')
+    await privacy.getByText('两项均已关闭').waitFor()
+    assert.doesNotMatch(await privacy.innerText(), /占用空间|查看备份|运行日志/)
+    assert.deepEqual(await page.evaluate(() => window.privacyCalls), [])
+    const terms = privacy.getByRole('button', { name: '查看用户协议', exact: true })
+    assert.equal(await terms.count(), 1)
+    await terms.click()
+    await privacy.getByRole('button', { name: '查看隐私政策', exact: true }).click()
+    assert.deepEqual(await page.evaluate(() => window.privacyCalls), ['terms', 'privacy'])
+  })
+
   check('settings searches by alias, respects composition and highlights without toggling controls', async (page) => {
     await page.setViewportSize({ width: 960, height: 560 })
     await open('首页6_搜索', '.xm-search')
