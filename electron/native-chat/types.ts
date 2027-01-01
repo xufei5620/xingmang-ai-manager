@@ -581,6 +581,8 @@ export interface NativeChatTurnCompletedEvent {
   readonly text?: string
   /** `text` is the last message alone. Without it, it may as well be the whole turn over again. */
   readonly lastMessageOnly?: true
+  /** All of `text` was already handed over as deltas. Do not look for a missing part. */
+  readonly alreadyStreamed?: true
   readonly usage?: NativeChatTokenUsage
   readonly stopReason?: string
   readonly timestamp?: string

@@ -230,6 +230,10 @@ interface ActiveCodexTurn {
   streamedAgentDelta: boolean
   /** The message that is being said. */
   agentMessageId: string | null
+  /** What that message streamed, exactly as the tool sent it. */
+  agentMessageText: string
+  /** Every word of the last message was already handed over while it was written. */
+  finalAnswerStreamed: boolean
   accumulatedText: string
   finalAnswer: string | null
   lastError: unknown
@@ -841,6 +845,8 @@ function createTurnState(
     startedEmitted: false,
     streamedAgentDelta: false,
     agentMessageId: null,
+    agentMessageText: '',
+    finalAnswerStreamed: false,
     accumulatedText: '',
     finalAnswer: null,
     lastError: null,
@@ -1638,7 +1644,9 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
           type: 'message-ended', nativeSessionId: session.nativeSessionId, turnId: turn.turnId!, requestId: turn.requestId,
         }, session)
       }
+      if (messageId && messageId !== turn.agentMessageId) turn.agentMessageText = ''
       turn.agentMessageId = messageId ?? turn.agentMessageId
+      turn.agentMessageText += delta
       turn.streamedAgentDelta = true
       turn.accumulatedText += delta
       emitAdapterEvent({
@@ -1756,8 +1764,13 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
       if (itemType === 'agentMessage') {
         if (typeof item.text === 'string' && item.text) {
           turn.finalAnswer = item.text
+          // Compare before redacting. A home folder or an address that came in
+          // pieces is hidden in the whole text only, and then looks like news.
+          const streamed = turn.agentMessageId === null || turn.agentMessageId === itemId ? turn.agentMessageText : ''
+          turn.finalAnswerStreamed = streamed.trimEnd().startsWith(item.text.trimEnd())
           if (!turn.streamedAgentDelta) {
             turn.accumulatedText = item.text
+            turn.finalAnswerStreamed = true
             emitAdapterEvent({
               type: 'text-delta',
               nativeSessionId: session.nativeSessionId,
@@ -1881,6 +1894,7 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
         requestId: turn.requestId,
         ...(finalText ? { text: redactStringForContext(finalText, session) } : {}),
         ...(turn.finalAnswer !== null ? { lastMessageOnly: true } : {}),
+        ...(turn.finalAnswer === null || turn.finalAnswerStreamed ? { alreadyStreamed: true } : {}),
         ...(finalUsage ? { usage: finalUsage } : {}),
         stopReason: status === 'interrupted' ? 'interrupted' : 'completed',
       }, session)

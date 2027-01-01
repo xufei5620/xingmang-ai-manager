@@ -215,12 +215,24 @@ export function createNativeChatStream(options: NativeChatStreamOptions): Native
       append('assistant', state.open || unseen ? missing : missing.trimStart())
     } else if (state.open || unseen) {
       const segment = (state.open ? last : '') + unseen
-      if (final.startsWith(segment) || !final.endsWith(segment)) append('assistant', missingFinalText(segment, final))
+      if (final.startsWith(segment)) append('assistant', final.slice(segment.length))
+      else if (final.endsWith(segment)) return
+      else if (!lastMessageOnly) append('assistant', missingFinalText(segment, final))
+      else if (!segment.trimEnd().endsWith(final.trimEnd())) replaceSegment(final)
     } else if (final !== last && !shown.endsWith(final) && withoutSpaces(final) !== withoutSpaces(shown)) {
       // Ending with the words shown before the last tool proves nothing: a new
       // answer may simply finish with them.
       append('assistant', final)
     }
+  }
+
+  // The tool rewrote its last message after streaming it. The finished text
+  // wins; appending it would show the same answer twice.
+  function replaceSegment(final: string): void {
+    flush(true)
+    if (closed || !current()) return
+    const message = messages.get(segmentId('assistant'))
+    if (message) messages.set(message.messageId, { ...message, content: final })
   }
 
   function updateUsage(sample: NativeChatTokenUsage): void {
@@ -284,7 +296,7 @@ export function createNativeChatStream(options: NativeChatStreamOptions): Native
         return
       case 'turn-completed': {
         receivedFinal = true
-        if (event.text) completeText(event.text, event.lastMessageOnly === true)
+        if (event.text && event.alreadyStreamed !== true) completeText(event.text, event.lastMessageOnly === true)
         if (event.usage) updateUsage(event.usage)
         return
       }

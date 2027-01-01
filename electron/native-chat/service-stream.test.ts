@@ -180,6 +180,19 @@ describe('createNativeChatStream', () => {
     }
   })
 
+  it('shows the finished text once when it differs from what was streamed', () => {
+    const { stream, delta, events } = fixture('codex')
+    delta('先建好文件')
+    for (const event of use('one')) stream.accept(event)
+    delta('做好了：/home/someone/a.html，可以打开。')
+    vi.advanceTimersByTime(50)
+    stream.accept({ ...scope, type: 'turn-completed', text: '做好了：~/a.html，可以打开。', lastMessageOnly: true })
+    stream.finish({ status: 'completed' })
+    expect(stream.messages().filter(({ role }) => role === 'assistant').map(({ content }) => content))
+      .toEqual(['先建好文件', '做好了：~/a.html，可以打开。'])
+    expect(events.at(-1)).toMatchObject({ type: 'turn-completed', message: { content: '做好了：~/a.html，可以打开。' } })
+  })
+
   it('keeps something said on the way apart from the answer that follows at once', () => {
     const { stream, delta } = fixture('codex')
     delta('我先看一下')

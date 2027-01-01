@@ -4,6 +4,7 @@ import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { createNativeChatStream } from '../service-stream'
 import { createNativeChatGuard } from '../guard'
 import { createAiAssetStoreAttachmentResolver, type NativeChatAttachmentResolver } from '../attachments'
 import { account, cleanUpServices, fixture as chatFixture } from '../service.test-support'
@@ -1231,6 +1232,38 @@ describe('codex native-chat adapter + createNativeChatGuard integration', () => 
     expect(serialized).not.toContain('sk-extraSecretToken123456789')
     expect(serialized).not.toContain(userHome)
     await g3.close()
+  })
+
+  it.each([
+    ['a file in the home folder', (home: string) => `🌙 [点击打开《月光骑行》](${home}/Desktop/moon.html)\n\n已按要求跳过测试。`],
+    ['an address', () => '资料在 https://example.com?page=2#top ，已经核对过。'],
+  ])('shows an answer that names %s once', async (_name, write) => {
+    const userHome = trackTempDir('xm-codex-once-home-')
+    const answer = write(userHome)
+    const { adapter } = makeAdapterForScenario({
+      userHome,
+      // Real models send a few characters at a time.
+      scenario: { streamDeltas: (answer.match(/[\s\S]{1,5}/gu) ?? []).map(delta => ({ channel: 'text', delta })), finalMessage: answer, finalMessageId: 'msg_1' },
+    })
+    const guard = createNativeChatGuard(adapter)
+    const stream = createNativeChatStream({
+      lease: { siteId: 'xm', userId: 1, sessionRevision: 1 }, conversationId: 'chat', turnId: 'turn', providerId: 'codex',
+      userMessage: { role: 'user', turnId: 'turn', messageId: 'user', content: '画一个动画', createdAt: '2027-01-01T00:00:00Z', status: 'completed' },
+      now: () => '2027-01-01T00:00:00Z', isCurrent: () => true, emit() {},
+    })
+    stream.start()
+    let completed = false
+    guard.subscribe(event => {
+      stream.accept(event)
+      completed ||= event.type === 'turn-completed'
+    })
+    const opened = await guard.openOrResumeSession({ projectFolder: trackTempDir('xm-codex-once-'), permissionMode: 'ask' })
+    if (!opened.ok) throw new Error(opened.error.code)
+    await guard.sendMessage({ requestId: 'once', nativeSessionId: opened.data.nativeSessionId, text: '画一个动画' })
+    await vi.waitFor(() => expect(completed).toBe(true))
+    stream.finish({ status: 'completed' })
+    expect(stream.answer()).toBe(answer)
+    await guard.close()
   })
 
   it('preserves trailing s/x/sk/xm stream fragments without loss and redacts split sk-... and gateway.token secrets', async () => {

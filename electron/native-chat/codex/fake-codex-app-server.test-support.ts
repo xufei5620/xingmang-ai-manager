@@ -43,6 +43,8 @@ export interface FakeCodexScenario {
     readonly params: Record<string, unknown>
     readonly notificationsBefore?: ReadonlyArray<{ readonly method: string; readonly params: Record<string, unknown> }>
   }>
+  /** The item the final message belongs to. The streamed words come under msg_1. */
+  readonly finalMessageId?: string
   readonly streamDeltas?: ReadonlyArray<{ readonly channel: 'text' | 'reasoning'; readonly delta: string }>
   readonly finalMessage?: string
   readonly exitAfterStream?: boolean
@@ -443,7 +445,7 @@ rl.on('line', async (line) => {
       if (scenario.finalMessage) {
         send({
           method: 'item/completed',
-          params: { threadId: activeThreadId, turnId, item: { id: 'msg_last', type: 'agentMessage', text: scenario.finalMessage } },
+          params: { threadId: activeThreadId, turnId, item: { id: scenario.finalMessageId ?? 'msg_last', type: 'agentMessage', text: scenario.finalMessage } },
         })
       }
 

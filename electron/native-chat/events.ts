@@ -570,6 +570,7 @@ export function buildWhitelistedAdapterEvent(
         turnId: raw.turnId,
         ...(raw.text !== undefined ? { text: redactFinishedText(raw.text, secrets) } : {}),
         ...(raw.lastMessageOnly === true ? { lastMessageOnly: true } : {}),
+        ...(raw.alreadyStreamed === true ? { alreadyStreamed: true } : {}),
         ...(usage !== undefined ? { usage } : {}),
         ...(raw.stopReason !== undefined ? { stopReason: raw.stopReason } : {}),
       }
