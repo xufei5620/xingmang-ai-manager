@@ -431,7 +431,7 @@ export function createCodeWorkbench(options: CodeWorkbenchServiceOptions): CodeW
   }
 
   function onChatEvent(event: ChatDomainEvent): void {
-    if (event.type === 'message-delta' || event.type === 'reasoning-delta') return
+    if (event.type === 'message-delta' || event.type === 'reasoning-delta' || event.type === 'turn-preparing') return
     const eventId = 'conversationId' in event ? event.conversationId : event.type === 'conversation-updated' ? event.conversation.conversationId : undefined
     const target = session
     if (eventId === undefined || !target?.data || !isLive(target)) return

@@ -1,4 +1,4 @@
-import type { ChatActivityRecord } from '../../../core/chat-contract'
+import type { ChatActivityKind, ChatActivityRecord } from '../../../core/chat-contract'
 import type { IconName } from '../../ui/Icon'
 import { flattenStatement } from './format'
 import type { StepItem } from './transcript'
@@ -51,6 +51,12 @@ export function labelForStep(step: StepItem): string {
   // 分不出类别的，和星芒自己做的（例如建文件夹），主程序会写好一句中文；“已完成其他操作”等于没说。
   const own = step.activities.length === 1 && (step.kind === 'other' || step.kind === 'list-directory') ? flattenStatement(step.activities[0]?.label ?? '') : ''
   return own.startsWith('已') ? own : `已${verb}${rest}`
+}
+
+/** 内容还在写、步骤还没开始时的那句话。很快就写完的那几类不单独说。 */
+export function labelForPreparing(kind: ChatActivityKind | undefined): string {
+  if (kind === 'edit-file') return '正在写文件'
+  return kind === 'command' ? '正在准备命令' : '正在处理'
 }
 
 /** 名字右边的浅灰小字。某一步没成，AI 多半会自己换办法，所以不用红色。 */

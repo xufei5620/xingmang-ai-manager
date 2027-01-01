@@ -144,7 +144,7 @@ export function createChatStatus({ index, reads, service, currentLease, platform
       }
       return
     }
-    if (event.type === 'reasoning-delta' || event.type === 'tool-activity') return
+    if (event.type === 'reasoning-delta' || event.type === 'tool-activity' || event.type === 'turn-preparing') return
     if (event.type === 'turn-completed') return completed(event)
     const lease = scope.getLease()
     if (!lease || event.sessionRevision !== lease.sessionRevision) return

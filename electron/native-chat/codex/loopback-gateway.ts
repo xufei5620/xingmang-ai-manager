@@ -14,6 +14,7 @@ import {
   DEFAULT_LOOPBACK_CONNECT_TIMEOUT_MS,
   DEFAULT_LOOPBACK_IDLE_TIMEOUT_MS,
 } from '../loopback-timeout'
+import { readToolCallName } from '../loopback-tool-call'
 import {
   buildLoopbackTurnGateRejectErrorBody,
   createLoopbackTurnGate,
@@ -92,6 +93,8 @@ export interface CodexLoopbackGatewayOptions {
   readonly connectTimeoutMs?: number
   readonly idleTimeoutMs?: number
   readonly requestTimeoutMs?: number
+  /** Called when the model begins to write the arguments of a tool call. */
+  readonly onToolCall?: (toolName: string) => void
   readonly fetchImpl?: typeof fetch
 }
 
@@ -726,6 +729,8 @@ export async function startCodexLoopbackGateway(
             if (isPlainObject(parsed) && parsed.type === 'ping' && Object.keys(parsed).length === 1) return
             if (isData || (isPlainObject(parsed) && isPlainObject(parsed.error))) {
               recordUsageFromParsed(parsed, targetApiKey, setUsageForRequest, setErrorForRequest, answerStarted)
+              const toolName = options.onToolCall && readToolCallName(parsed)
+              if (toolName) options.onToolCall?.(toolName)
             }
           } catch {
             // 无法确认前面只有保活时，后续报错不能用来提示客户充值。

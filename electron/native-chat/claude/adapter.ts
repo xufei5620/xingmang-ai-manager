@@ -2071,7 +2071,15 @@ export function createClaudeNativeChatAdapter(
         }
         if (block && block.type === 'tool_use') {
           // 流式开头的参数还是空的，命令和文件名要等同一次调用的完整内容；那一份在工具动手之前就到。
-          if (isPlainRecord(block.input) && Object.keys(block.input).length === 0) return
+          if (isPlainRecord(block.input) && Object.keys(block.input).length === 0) {
+            if (typeof block.name === 'string' && block.name.trim()) {
+              emitRawEvent(session, {
+                type: 'action-preparing', nativeSessionId: session.nativeSessionId, turnId: turn.turnId, requestId: turn.requestId,
+                toolName: block.name.trim(),
+              })
+            }
+            return
+          }
           const actionId =
             typeof block.id === 'string' && block.id.trim()
               ? block.id.trim()

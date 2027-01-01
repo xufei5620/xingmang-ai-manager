@@ -9,7 +9,7 @@ import type {
 import type { UiAccountLease, UiDomainError } from '../ui-bridge/core/common'
 import { createLiveFileChanges } from './service-files'
 import type { ServiceProviderId } from './service-model'
-import { buildActivityMessage, buildStreamUsage, buildStreamUserMessage } from './service-stream-records'
+import { activityKind, buildActivityMessage, buildStreamUsage, buildStreamUserMessage } from './service-stream-records'
 import { missingFinalText, takeStreamDelta } from './service-stream-text'
 import type { NativeChatGuardEvent, NativeChatTokenUsage } from './types'
 
@@ -266,6 +266,13 @@ export function createNativeChatStream(options: NativeChatStreamOptions): Native
       case 'message-ended':
         closeSegments()
         return
+      case 'action-preparing': {
+        const kind = activityKind({ actionType: event.toolName, toolName: event.toolName })
+        // The line must not overtake the words written before it.
+        flush()
+        if (!closed && current()) options.emit({ type: 'turn-preparing', ...scope, kind })
+        return
+      }
       case 'action-started':
       case 'action-completed': {
         progress = true

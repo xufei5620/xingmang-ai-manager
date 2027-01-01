@@ -892,6 +892,13 @@ export function createDeepSeekNativeChatAdapter(
         connectTimeoutMs: deps.connectTimeoutMs,
         idleTimeoutMs: deps.idleTimeoutMs,
         turnGate,
+        onToolCall: (toolName) => {
+          const turn = sessionObj?.activeTurn
+          if (!sessionObj || !turn || turn.stopped || turn.settled) return
+          emitEvent({
+            type: 'action-preparing', nativeSessionId: sessionObj.nativeSessionId, turnId: turn.turnId, requestId: turn.requestId, toolName,
+          })
+        },
         resolveUpstream: async () => {
           const target = await deps.resolveUpstream({
             purpose: 'request',

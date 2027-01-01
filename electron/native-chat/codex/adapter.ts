@@ -2528,8 +2528,16 @@ export function createCodexNativeChatAdapter(options: CodexNativeChatAdapterOpti
     const knownSensitiveValues = new Set<string>()
     const turnGate = createLoopbackTurnGate()
 
-    const gateway = await startCodexLoopbackGateway({
+    const gateway: CodexLoopbackGateway = await startCodexLoopbackGateway({
       turnGate,
+      onToolCall: (toolName) => {
+        const session = [...sessions.values()].find(candidate => candidate.gateway === gateway)
+        const turn = session?.activeTurn
+        if (!session || !turn?.turnId || turn.settled || turn.stopped) return
+        emitAdapterEvent({
+          type: 'action-preparing', nativeSessionId: session.nativeSessionId, turnId: turn.turnId, requestId: turn.requestId, toolName,
+        }, session)
+      },
       resolveUpstream: async () => {
         const target = await options.resolveUpstream()
         if (target.apiKey) knownSensitiveValues.add(target.apiKey)

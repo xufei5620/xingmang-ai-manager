@@ -502,6 +502,8 @@ export function buildWhitelistedAdapterEvent(
     }
     case 'message-ended':
       return { ...base, type: 'message-ended', turnId: raw.turnId }
+    case 'action-preparing':
+      return { ...base, type: 'action-preparing', turnId: raw.turnId, toolName: redactText(raw.toolName) }
     case 'action-started': {
       const args = raw.arguments !== undefined ? redactStructuredContent(raw.arguments, secrets) : undefined
       return withCodexFiles({

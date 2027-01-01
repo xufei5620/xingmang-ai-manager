@@ -1,9 +1,10 @@
 import { Fragment, memo, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import type { ChatConversationDetail, ChatMessageRecord } from '../../../core/chat-contract'
+import type { ChatActivityKind, ChatConversationDetail, ChatMessageRecord } from '../../../core/chat-contract'
 import { Button, IconButton } from '../../ui/controls'
 import { Icon } from '../../ui/Icon'
 import type { ProviderLogoName } from '../../ui/ProviderLogo'
 import { AssistantRow, UserBubble } from './Bubbles'
+import { Elapsed } from './elapsed'
 import { FileChanges, type FileChangeActions, type FileDiff } from './FileChanges'
 import { findLast } from './find-last'
 import { formatClock, formatDuration, iconForFile, toSkillBubble } from './format'
@@ -13,6 +14,7 @@ import { canAnswerLater } from './question-draft'
 import type { QuestionLogEntry } from './question-log'
 import { QuestionRecord, UnansweredQuestion } from './QuestionRecord'
 import { Step, StepRow, Subagents, Thinking } from './Steps'
+import { labelForPreparing } from './step-label'
 import { describeInstalling, describeRecharged, describeStop, resumeAction, retryChargeWarning, type NoticeActionId, type StopCause, type StopNotice } from './stop-notice'
 import { buildTurn, sameMessages, splitAtRecords, type TranscriptItem, type TurnStop } from './transcript'
 
@@ -94,8 +96,8 @@ export interface TurnViewProps extends TranscriptProviderInfo, StopProgress {
   turnId: string
   messages: ReadonlyArray<ChatMessageRecord>
   active: boolean
-  /** 等客户确认或正在停止时，这一轮仍然活动，但不该提示回答中断。 */
-  responding?: boolean
+  /** 正在写哪一类步骤的内容，还没动手。 */
+  preparing?: ChatActivityKind
   /** 只有最后一轮给“继续”“重试”这些按钮，前面的只留文字。 */
   latest: boolean
   lastStop?: Pick<ChatConversationDetail, 'lastStopReason' | 'lastStopHasProgress' | 'lastStopRequestSent'>
@@ -123,15 +125,12 @@ function Stopped({ stop, latest, turnId, onAction }: { stop: TurnStop; latest: b
   )
 }
 
-/** 只看正在写的正文；客户打字或对话重读了同一份内容，都不能把这 30 秒往后推。 */
-function StalledReplyHint({ text }: { text: string }) {
-  const [stalled, setStalled] = useState(false)
-  useLayoutEffect(() => {
-    setStalled(false)
-    const timer = window.setTimeout(() => setStalled(true), 30_000)
-    return () => window.clearTimeout(timer)
-  }, [text])
-  return stalled ? <div className="conversation-step-row waiting" role="status"><Icon name="circle-alert" size={16} />还没收到新内容，网络可能断了</div> : null
+/**
+ * 正在写一份很长的文件时，几分钟里没有别的内容可看。一直写着在做什么、用了多久，客户才知道没有停。
+ * 网络真的断了，主程序会让这一轮停下并说明原因，这里不猜。
+ */
+function Progress({ preparing, since }: { preparing?: ChatActivityKind; since?: string }) {
+  return <div className="conversation-progress"><Shimmer>{labelForPreparing(preparing)}</Shimmer>{since && <span className="xm-number faint xm-nowrap"><Elapsed since={since} /></span>}</div>
 }
 
 /** 展开很长的处理过程时，正文可能还在屏幕外。只在这一段真的出现后才启用末尾的已读判断。 */
@@ -164,17 +163,15 @@ function TurnContent(props: TurnViewProps) {
   const showsPlan = planMarkdown !== undefined && !items.some((item) => item.type === 'text' && item.text.trim() === planMarkdown.trim())
   const waitingSubagent = items.some((item) => item.type === 'subagents' && item.agents.some(({ status }) => status === 'awaiting-approval'))
   const last = items.at(-1)
-  // 帮手可能没有单独一行，工具运行中也能插入进度文字。只在本轮没有活动进行、末条原始消息仍是这段正文时计时。
-  const writing = last?.type === 'text' && last.streaming && messages.at(-1)?.messageId === last.key
-    && !messages.some(({ activity }) => activity?.status === 'running')
-  const idle = active && !waiting && !isMoving(last)
+  // 有一步正在做的，那一行自己有用时。正在出字的也算：写完这句可能就去写文件，中间不能什么都没有。
+  const working = active && !waiting && (last?.type === 'text' || !isMoving(last))
   // 本地保存的提问不代表工具仍有这一轮，缺轮时也不能从提问卡接着发。
   const canResume = latest && !(stop?.byCustomer && stop.historyMissing)
   const unanswered = items.some((item) => item.type === 'question' && item.entry.result.kind === 'unanswered' && isReopenable(item.entry))
   // 答过的记录靠右，把 AI 的话分成前后几段。
   const parts = splitAtRecords(items)
   const rest = parts.at(-1)?.items ?? []
-  const quiet = !idle && !stop && !fileChanges && !turn.finishedAt && !showsPlan && (!waiting || waiting === 'question')
+  const quiet = !working && !stop && !fileChanges && !turn.finishedAt && !showsPlan && (!waiting || waiting === 'question')
   const empty = rest.length === 0 && process.length === 0 && quiet
   return (
     <div className="conversation-turn" data-turn={turnId}>
@@ -198,8 +195,7 @@ function TurnContent(props: TurnViewProps) {
           {showsPlan && <Markdown text={planMarkdown} onOpenLink={actions.onOpenLink} onCopy={actions.onCopy} />}
           {waiting === 'approval' && !waitingSubagent && <div className="conversation-step-row waiting"><Icon name="hand" size={16} />等待批准</div>}
           {/* 这里的每一轮都已经交给工具了，等的是回答；还在打开工具时显示的是没发完的那一条。 */}
-          {idle && <Shimmer>正在处理</Shimmer>}
-          {props.responding && !waiting && !waitingSubagent && writing && <StalledReplyHint key={last.key} text={last.text} />}
+          {working && <Progress preparing={props.preparing} since={user?.createdAt} />}
           {fileChanges && <FileChanges changes={fileChanges} diffs={props.diffs} isSystemOpenable={props.isSystemOpenable} onRequestDiff={actions.onRequestDiff} onOpenFile={actions.onOpenFile} onRevealFile={actions.onRevealFile} onOpenFolder={actions.onOpenFolder} />}
           {/* 主动停止时提问卡已有按钮。意外中断仍需说明原因和重试风险。 */}
           {stop && !(unanswered && canResume && stop.byCustomer) && (stop.byCustomer

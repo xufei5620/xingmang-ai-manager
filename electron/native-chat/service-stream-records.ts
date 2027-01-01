@@ -59,7 +59,7 @@ export function buildStreamUsage(
   }
 }
 
-function activityKind(event: Action): ChatActivityKind {
+export function activityKind(event: Pick<Action, 'actionType' | 'toolName'>): ChatActivityKind {
   const kind = event.actionType.slice(0, 128).toLowerCase()
   const tool = event.toolName?.slice(0, 128).toLowerCase() ?? ''
   if (kind === 'mcp_tool' || kind === 'mcptoolcall' || tool.startsWith('mcp__')) return 'connector'

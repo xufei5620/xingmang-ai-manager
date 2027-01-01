@@ -13,6 +13,7 @@ import {
   DEFAULT_LOOPBACK_IDLE_TIMEOUT_MS,
   createLoopbackRequestTimeout,
 } from '../loopback-timeout'
+import { readToolCallName } from '../loopback-tool-call'
 import {
   createLoopbackTurnGate,
   LOOPBACK_TURN_GATE_REJECT_HEADERS,
@@ -77,6 +78,8 @@ export interface DeepSeekLoopbackGatewayOptions {
   readonly connectTimeoutMs?: number
   readonly idleTimeoutMs?: number
   readonly requestTimeoutMs?: number
+  /** Called when the model begins to write the arguments of a tool call. */
+  readonly onToolCall?: (toolName: string) => void
   readonly fetchImpl?: typeof fetch
 }
 
@@ -663,6 +666,8 @@ export async function startDeepSeekLoopbackGateway(
             if (isPlainObject(parsed) && parsed.type === 'ping' && Object.keys(parsed).length === 1) return
             if (isData || (isPlainObject(parsed) && isPlainObject(parsed.error))) {
               recordUsageFromParsed(parsed, targetApiKey, setUsageForRequest, setErrorForRequest, answerStarted)
+              const toolName = options.onToolCall && readToolCallName(parsed)
+              if (toolName) options.onToolCall?.(toolName)
             }
           } catch {
             // 无法确认前面只有保活时，后续报错不能用来提示客户充值。

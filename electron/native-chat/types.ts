@@ -176,6 +176,7 @@ export const NATIVE_CHAT_EVENT_TYPES = [
   'turn-started',
   'text-delta',
   'message-ended',
+  'action-preparing',
   'action-started',
   'action-completed',
   'approval-requested',
@@ -503,6 +504,16 @@ export interface NativeChatMessageEndedEvent {
   readonly timestamp?: string
 }
 
+/** The model is still writing what the tool is to do. A long file takes minutes, with nothing else to report. */
+export interface NativeChatActionPreparingEvent {
+  readonly type: 'action-preparing'
+  readonly nativeSessionId: string
+  readonly turnId: string
+  readonly requestId?: string
+  readonly toolName: string
+  readonly timestamp?: string
+}
+
 export interface NativeChatActionStartedEvent {
   readonly type: 'action-started'
   readonly nativeSessionId: string
@@ -623,6 +634,7 @@ export type NativeChatAdapterEvent =
   | NativeChatTurnStartedEvent
   | NativeChatTextDeltaEvent
   | NativeChatMessageEndedEvent
+  | NativeChatActionPreparingEvent
   | NativeChatActionStartedEvent
   | NativeChatActionCompletedEvent
   | NativeChatApprovalRequestedEvent
@@ -636,6 +648,7 @@ export type NativeChatGuardEvent =
   | NativeChatTurnStartedEvent
   | NativeChatTextDeltaEvent
   | NativeChatMessageEndedEvent
+  | NativeChatActionPreparingEvent
   | NativeChatActionStartedEvent
   | NativeChatActionCompletedEvent
   | NativeChatApprovalRequestedEvent

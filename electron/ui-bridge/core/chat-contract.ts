@@ -880,6 +880,8 @@ export interface ChatConversationDetail extends ChatConversationSummary {
   readonly messages: readonly ChatMessageRecord[]
   readonly pendingRequest: ChatInteractiveRequest | null
   readonly historyPagination?: ChatConversationHistoryPagination
+  /** AI 正在写哪一类步骤的内容。界面按 `turn-preparing` 自己记，主程序不给。 */
+  readonly preparing?: ChatActivityKind
 }
 
 export interface ChatConversationListPage {
@@ -1312,6 +1314,17 @@ export type ChatDomainEvent =
       readonly conversationId: string
       readonly turnId: string
       readonly message: ChatMessageRecord
+    }
+  /**
+   * AI 正在写下一步要做的内容，例如一份很长的文件，写完才会有对应的 `tool-activity`。
+   * 只用来告诉客户在做什么：不算做过的步骤，不进记录，重新读对话时没有。
+   */
+  | {
+      readonly type: 'turn-preparing'
+      readonly sessionRevision: number
+      readonly conversationId: string
+      readonly turnId: string
+      readonly kind: ChatActivityKind
     }
   | {
       readonly type: 'context-usage-updated'

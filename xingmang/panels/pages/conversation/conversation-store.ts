@@ -47,8 +47,7 @@ function endTurn(messages: ReadonlyArray<ChatMessageRecord>, event: EndedTurn, a
   })
 }
 
-/** 一条事件改出新的一份对话。没变的消息还是原来那个对象，界面靠这一点只重画正在变的那一轮。 */
-export function applyChatEvent(detail: ChatConversationDetail, event: ChatDomainEvent, now: () => Date): ChatConversationDetail {
+function applyEvent(detail: ChatConversationDetail, event: ChatDomainEvent, now: () => Date): ChatConversationDetail {
   if (event.type === 'conversation-updated') return event.conversation.conversationId === detail.conversationId ? { ...detail, ...event.conversation } : detail
   if (!('conversationId' in event) || event.conversationId !== detail.conversationId) return detail
   switch (event.type) {
@@ -63,6 +62,8 @@ export function applyChatEvent(detail: ChatConversationDetail, event: ChatDomain
     case 'question-recorded':
     case 'tool-activity':
       return { ...detail, messages: upsertMessage(detail.messages, event.message) }
+    case 'turn-preparing':
+      return detail.activeTurnId === event.turnId ? { ...detail, preparing: event.kind } : detail
     case 'context-usage-updated':
       return { ...detail, contextUsage: event.contextUsage }
     case 'interactive-request-opened':
@@ -92,6 +93,15 @@ export function applyChatEvent(detail: ChatConversationDetail, event: ChatDomain
     default:
       return detail
   }
+}
+
+/** 又有了新内容、新步骤，或者这一轮完了，刚才在写的那一份就写完了。 */
+const endsPreparing: ReadonlySet<ChatDomainEvent['type']> = new Set(['turn-started', 'message-delta', 'reasoning-delta', 'tool-activity', 'interactive-request-opened', 'turn-completed', 'turn-stopped', 'turn-failed'])
+
+/** 一条事件改出新的一份对话。没变的消息还是原来那个对象，界面靠这一点只重画正在变的那一轮。 */
+export function applyChatEvent(detail: ChatConversationDetail, event: ChatDomainEvent, now: () => Date): ChatConversationDetail {
+  const next = applyEvent(detail, event, now)
+  return next !== detail && next.preparing && endsPreparing.has(event.type) ? { ...next, preparing: undefined } : next
 }
 
 /** 把较早的一页接在前面。两页有重的，以现在界面上的为准。 */
