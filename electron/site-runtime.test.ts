@@ -2,8 +2,8 @@ import { strict as assert } from 'node:assert'
 import { describe, it } from 'vitest'
 import { providerBaseUrls, providerIds } from './catalog'
 import { relayProviderBaseUrls, relaySites, requireRelaySite, type RelaySite } from './relay-sites'
-import { createSiteRuntime, requireXmSiteRuntimeDefinition } from './site-runtime'
-import type { AccountIdentitySource } from './active-identity'
+import { requireXmSiteRuntimeDefinition } from './site-runtime'
+import { createActiveIdentityReader, type AccountIdentitySource } from './active-identity'
 
 function withPatch(id: string, patch: Partial<RelaySite>, check: () => void): void {
   const site = requireRelaySite(id)
@@ -90,7 +90,7 @@ describe('xm-only site runtime', () => {
     })
   })
 
-  it('keeps the exact client instance and does not trigger authentication during construction', () => {
+  it('builds an identity reader without freezing or consulting its account service', () => {
     let reads = 0
     const account = {
       ...client(),
@@ -99,18 +99,23 @@ describe('xm-only site runtime', () => {
         return { authenticated: false, account: null }
       },
     }
-    const runtime = createSiteRuntime(requireXmSiteRuntimeDefinition('solov'), account)
-    assert.equal(runtime.accountService, account)
+    const identities = createActiveIdentityReader(requireXmSiteRuntimeDefinition('solov'), account)
     assert.equal(reads, 0)
-    assert.ok(Object.isFrozen(runtime))
-    assert.ok(Object.isFrozen(runtime.definition))
     assert.ok(!Object.isFrozen(account))
-    assert.equal(runtime.identities.read(), null)
+    assert.equal(identities.read(), null)
     assert.equal(reads, 1)
   })
 
-  it('fails closed when a client lacks the required session revision method', () => {
-    const bad = { getSessionState: () => ({ authenticated: false, account: null }) } as unknown as AccountIdentitySource
-    assert.throws(() => createSiteRuntime(requireXmSiteRuntimeDefinition('solov'), bad), /缺少会话版本/)
+  it('cannot read an identity without a session revision method', () => {
+    let reads = 0
+    const bad = {
+      getSessionState() {
+        reads += 1
+        return { authenticated: false, account: null }
+      },
+    } as unknown as AccountIdentitySource
+    const identities = createActiveIdentityReader(requireXmSiteRuntimeDefinition('solov'), bad)
+    assert.throws(() => identities.read(), { name: 'TypeError', message: /getSessionRevision/ })
+    assert.equal(reads, 0)
   })
 })

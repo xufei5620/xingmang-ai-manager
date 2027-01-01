@@ -54,12 +54,6 @@ export const AI_CHAT_PHRASE_LIMITS = {
   length: 2_000,
 } as const
 
-export type AiChatGroup = {
-  id: string
-  label: string
-  ratio?: number
-}
-
 export type AiChatRole = 'system' | 'user' | 'assistant'
 
 export type AiChatMessage = {
@@ -471,20 +465,6 @@ function requireBoundedIdentifier(
   return normalized
 }
 
-export function validateAiChatGroup(group: AiChatGroup): AiChatGroup {
-  if (!group || typeof group !== 'object') {
-    throw new AiChatProtocolError('invalid-group', 'group must be an object')
-  }
-  const id = requireBoundedIdentifier(group.id, 'group', AI_CHAT_LIMITS.groupLength)
-  if (typeof group.label !== 'string' || group.label.trim().length === 0 || group.label.length > AI_CHAT_LIMITS.groupLength) {
-    throw new AiChatProtocolError('invalid-group', 'group label is invalid')
-  }
-  if (group.ratio !== undefined && (!Number.isFinite(group.ratio) || group.ratio < 0)) {
-    throw new AiChatProtocolError('invalid-group', 'group ratio is invalid')
-  }
-  return { id, label: group.label.trim(), ...(group.ratio === undefined ? {} : { ratio: group.ratio }) }
-}
-
 function createImageCapability(
   model: string,
   definition: ImagePresetDefinition,
@@ -569,10 +549,6 @@ export function getKnownImageModelPresets(options: { includeHidden?: boolean } =
   return KNOWN_IMAGE_MODEL_IDS
     .map((model) => createImageCapability(model, IMAGE_PRESET_DEFINITIONS[model], 'preset'))
     .filter((capability) => options.includeHidden || !capability.hidden)
-}
-
-export function isImageModel(model: string): boolean {
-  return resolveAiModelCapability(model).kind === 'image'
 }
 
 // xm 站 2026-10-14 把「图片模型-中转/订阅」改成本名「图片模型」，10-16 删了老名字。

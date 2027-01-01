@@ -317,14 +317,13 @@ export function buildCodexDesktopActivationFailureSummary(
  * or "could not look". The unit tests map every cmdlet in each script to one
  * of these names, so a new cmdlet cannot slip in without its module.
  */
-export const codexDesktopStartAppProbeModules = ['Microsoft.PowerShell.Utility', 'StartLayout'] as const
 export const codexDesktopProcessProbeModules = ['Microsoft.PowerShell.Utility', 'CimCmdlets'] as const
 export const codexDesktopPackageProbeModules = ['Microsoft.PowerShell.Utility', 'Appx'] as const
 export const codexDesktopAppxCommandModules = ['Appx'] as const
 export const codexDesktopPackageInspectionModules = ['Microsoft.PowerShell.Utility'] as const
 
 /**
- * The limit for the probes that run on their own: start menu, the scan and
+ * The limit for the probes that run on their own: the scan and
  * launch process lists, and the Appx package query before an install, update,
  * uninstall or reset. Exported so the packaged-job smoke holds each probe to
  * the limit the app actually gives it.
@@ -493,24 +492,6 @@ export function buildCodexDesktopWorkspaceUrl(workspace: string): string {
   const url = new URL('codex://threads/new')
   url.searchParams.set('path', normalized)
   return url.href
-}
-
-/**
- * Builds the legacy Explorer plan for callers that only need to inspect the
- * encoded URL. Runtime launches must use AppModel activation directly; passing
- * this plan to Explorer can open the workspace folder when codex:// is not
- * registered by the installed package.
- */
-export function buildCodexDesktopWorkspaceLaunchPlan(
-  appUserModelId: string,
-  workspace: string,
-  baseEnv: NodeJS.ProcessEnv = process.env,
-): CodexDesktopLaunchPlan {
-  const plan = buildCodexDesktopLaunchPlan(appUserModelId, baseEnv)
-  return {
-    ...plan,
-    args: [buildCodexDesktopWorkspaceUrl(workspace)],
-  }
 }
 
 export interface CodexDesktopPackageSource {
@@ -1228,37 +1209,6 @@ const codexDesktopProbeScriptHeader = powerShellUtf8OutputStatement
 
 function codexDesktopStartAppsQuery(): string {
   return "@(Get-StartApps | Where-Object { $_.AppID -like 'OpenAI.Codex*!App' } | Select-Object Name, AppID)"
-}
-
-export function buildCodexDesktopStartAppProbeScript(): string {
-  return [
-    codexDesktopProbeScriptHeader,
-    buildPowerShellModuleImportStatement(codexDesktopStartAppProbeModules),
-    `$apps = ${codexDesktopStartAppsQuery()}`,
-    '$apps | ConvertTo-Json -Compress',
-  ].join('\n')
-}
-
-export async function findCodexDesktopStartApp(): Promise<StartAppEntry | null> {
-  const script = buildCodexDesktopStartAppProbeScript()
-
-  try {
-    const { stdout } = await execFileAsync(resolveWindowsPowerShellExecutable(), [
-      '-NoLogo',
-      '-NoProfile',
-      '-NonInteractive',
-      '-Command',
-      script,
-    ], {
-      env: trustedCommandEnvironment(),
-      windowsHide: true,
-      timeout: codexDesktopSingleProbeTimeoutMs,
-      maxBuffer: 1024 * 1024,
-    })
-    return selectCodexDesktopApp(parseStartAppsJson(stdout))
-  } catch {
-    return null
-  }
 }
 
 type CodexDesktopProcessScope = 'roots' | 'all'
