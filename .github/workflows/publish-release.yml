@@ -436,7 +436,9 @@ jobs:
     runs-on: windows-latest
     # 这个作业不读任何 secret，也不挂 environment：它只是出包。凭据集中在 publish
     # 作业里，那里才有需要保护的东西。
-    timeout-minutes: 120
+    # 0.2.27 那两次发版，星芒站这条腿都跑了 119 分钟（出包前整套检查占 116），原来的上限 120
+    # 一点余量没有，超时还会把另一条腿一起停掉。后面的 Defender 扫描最长另要 50 分钟。
+    timeout-minutes: 180
     # 两个站各出一套（开头「两个站，两套包」），两条腿同时跑。一条红了另一条也停：只有一个站的
     # Windows 包，这一版就不该往外发，publish 要的是整个作业成功。
     strategy:
