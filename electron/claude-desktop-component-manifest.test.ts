@@ -96,9 +96,14 @@ describe('parseJsLiteral', () => {
   })
 
   it('refuses anything that is not plain data', () => {
-    for (const text of ['{a:b}', '{a:f()}', '{a:`t`}', '{a:1', '{__proto__:1}', '{a:1,a:2}', '{a:"line\nbreak"}', '[1,]x', '{a:0x10}']) {
+    for (const text of ['{a:b}', '{a:f()}', '{a:`t`}', '{a:1', '{__proto__:1}', '{a:1,a:2}', '{a:"line\nbreak"}', '[1,]x', '{a:0x}', '{a:0x1g}', '{a:0x1.8}', '{a:0b10}', '{a:0o17}', '{a:0x20000000000000}']) {
       expect(parseJsLiteral(text, 0), text).toBeNull()
     }
+  })
+
+  it('reads the hexadecimal integers newer minifiers write for large sizes', () => {
+    expect(parseJsLiteral('{size:0x5060ee57,rawSize:0x280000000,small:0xE695C1}', 0)?.value).toEqual({ size: 1348529751, rawSize: 10737418240, small: 15111617 })
+    expect(parseJsLiteral('[0x0,0x1fffffffffffff]', 0)?.value).toEqual([0, Number.MAX_SAFE_INTEGER])
   })
 
   it('stops at the depth and length limits instead of reading on', () => {
@@ -120,6 +125,13 @@ describe('findClaudeDesktopVmBundle', () => {
     expect(bundle?.files.win32.x64?.[0]).toEqual(winRootfs)
     expect(bundle?.files.unix.arm64?.[0]).toEqual(macRootfs)
     expect(bundle?.files.win32.arm64).toHaveLength(1)
+  })
+
+  it('takes the same sizes when the minifier wrote them in hexadecimal', () => {
+    // 2026-12-30 的 Claude 20.12914.0：凡是十六进制写起来更短的大数字都变成了 0x…，旧的读法整份清单都读不出来（#2767）。
+    const text = vmChunk().replace(/(size|rawSize):(\d{8,})/gi, (_match, key: string, digits: string) => `${key}:0x${Number(digits).toString(16)}`)
+    expect(text).toContain('rawSize:0x280000000')
+    expect(findClaudeDesktopVmBundle(text)).toEqual(findClaudeDesktopVmBundle(vmChunk()))
   })
 
   it('gives null when the literal is missing or malformed', () => {

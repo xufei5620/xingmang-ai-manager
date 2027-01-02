@@ -96,7 +96,7 @@ function safeInteger(value: unknown, maximum: number): number | null {
 class LiteralError extends Error {}
 
 /**
- * 读一段压缩过的 JavaScript 对象/数组字面量：键是标识符或双引号字符串，值只认对象、数组、双引号字符串、数字、
+ * 读一段压缩过的 JavaScript 对象/数组字面量：键是标识符或双引号字符串，值只认对象、数组、双引号字符串、数字（含十六进制整数）、
  * true/false/null 和压缩器写的 `!0`/`!1`。别的（函数调用、变量、模板字符串）一律当读不出。深度、节点数、长度都设顶。
  * 返回值和读到哪儿为止（结尾那个括号的后一位）。
  */
@@ -223,6 +223,14 @@ export function parseJsLiteral(text: string, start: number, maximumLength = vmLi
         index += word.length
         return value
       }
+    }
+    // 2026-12-30 起 Claude 换了压缩工具，大数字写成 0x5060ee57 这样（#2767）。只收安全整数；大小、校验值后面照样核。
+    const hexadecimal = /^0x[0-9a-f]{1,14}/i.exec(text.slice(index, Math.min(limit, index + 16)))
+    if (hexadecimal && !/[A-Za-z0-9_$.]/.test(text[index + hexadecimal[0].length] ?? '')) {
+      const value = Number(hexadecimal[0])
+      if (!Number.isSafeInteger(value)) throw new LiteralError('number')
+      index += hexadecimal[0].length
+      return value
     }
     const number = /^-?(?:0|[1-9]\d{0,20})(?:\.\d{1,20})?(?:[eE][+-]?\d{1,3})?/.exec(text.slice(index, Math.min(limit, index + 48)))
     if (number && !/[A-Za-z0-9_$.]/.test(text[index + number[0].length] ?? '')) {
