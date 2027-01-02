@@ -422,6 +422,8 @@ test('the Windows packages are scanned by the built-in Microsoft Defender before
   assert.deepEqual(limits, [10, 5, 15])
   const worstCase = limits[0] + limits[1] + limits[2] * scanCalls.length
   assert.ok(worstCase < scan['timeout-minutes'], `${worstCase} < ${scan['timeout-minutes']}`)
+  // 出包前的整套检查实测近两小时：作业的上限得装得下它，再加上扫描跑满的那次。
+  assert.ok(windowsJob['timeout-minutes'] >= 120 + scan['timeout-minutes'], String(windowsJob['timeout-minutes']))
   // 在线多引擎扫描要把安装包传给第三方，D96 定了不加。
   assert.doesNotMatch(source, /virustotal/i)
 })
